@@ -161,8 +161,10 @@ def scan(
             typer.echo(f"Error writing output file {output}: {exc}", err=True)
             raise typer.Exit(code=1) from exc
 
+        labels = {"security": "Security", "finops": "FinOps"}
         cat_parts = [
-            f"{name.title()}: {cat.score:.1f}%" for name, cat in score.categories.items()
+            f"{labels.get(name, name.title())}: {cat.score:.1f}%"
+            for name, cat in score.categories.items()
         ]
         typer.echo(
             f"Overall score: {score.overall_score:.1f}% "

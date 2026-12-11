@@ -192,9 +192,7 @@ def check_host_namespaces(pods: list[dict[str, Any]]) -> list[Result]:
     for pod in pods:
         namespace, pod_name, spec = _pod_meta(pod)
         resource_id = format_resource_id(namespace, pod_name)
-        enabled = [
-            flag for flag in ("hostNetwork", "hostPID", "hostIPC") if spec.get(flag) is True
-        ]
+        enabled = [flag for flag in ("hostNetwork", "hostPID", "hostIPC") if spec.get(flag) is True]
         if enabled:
             flags_str = ", ".join(enabled)
             results.append(
@@ -348,9 +346,7 @@ def check_resource_limits(pods: list[dict[str, Any]]) -> list[Result]:
                 )
             else:
                 missing = [
-                    name
-                    for name, present in (("cpu", has_cpu), ("memory", has_mem))
-                    if not present
+                    name for name, present in (("cpu", has_cpu), ("memory", has_mem)) if not present
                 ]
                 results.append(
                     Result(
@@ -538,8 +534,7 @@ def check_cluster_admin_bindings(
                     resource=resource_id,
                     status="FAIL",
                     detail=(
-                        "Non-system ClusterRoleBinding references superuser group "
-                        "'system:masters'."
+                        "Non-system ClusterRoleBinding references superuser group 'system:masters'."
                     ),
                     category="security",
                 )

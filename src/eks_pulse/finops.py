@@ -307,7 +307,11 @@ def build_node_inventory(
         cpu_alloc = parse_cpu_millicores(allocatable.get("cpu"))
         mem_alloc = parse_memory_bytes(allocatable.get("memory"))
 
-        req_totals = pod_requests_by_node.get(raw_name, [0.0, 0.0]) if isinstance(raw_name, str) else [0.0, 0.0]
+        req_totals = (
+            pod_requests_by_node.get(raw_name, [0.0, 0.0])
+            if isinstance(raw_name, str)
+            else [0.0, 0.0]
+        )
         cpu_req, mem_req = req_totals[0], req_totals[1]
 
         cpu_pct = round((cpu_req / cpu_alloc) * 100.0, 1) if cpu_alloc > 0 else 0.0
@@ -405,8 +409,7 @@ def check_karpenter_adoption(
                 resource=resource_id,
                 status="FAIL",
                 detail=(
-                    "No node carries a karpenter.sh/nodepool label "
-                    "(--expect-karpenter is enabled)."
+                    "No node carries a karpenter.sh/nodepool label (--expect-karpenter is enabled)."
                 ),
                 category="finops",
             )
@@ -418,10 +421,7 @@ def check_karpenter_adoption(
             severity="MEDIUM",
             resource=resource_id,
             status="PASS",
-            detail=(
-                f"{karpenter_nodes}/{len(nodes)} node(s) carry a "
-                "karpenter.sh/nodepool label."
-            ),
+            detail=(f"{karpenter_nodes}/{len(nodes)} node(s) carry a karpenter.sh/nodepool label."),
             category="finops",
         )
     ]
@@ -520,7 +520,8 @@ def check_node_pressure(
                     status="FAIL",
                     detail=(
                         f"Requested resources exceed {max_request_pct:.0f}% of allocatable "
-                        f"(CPU: {item.cpu_request_pct:.1f}%, memory: {item.memory_request_pct:.1f}%)."
+                        f"(CPU: {item.cpu_request_pct:.1f}%, "
+                        f"memory: {item.memory_request_pct:.1f}%)."
                     ),
                     category="finops",
                 )
@@ -534,7 +535,8 @@ def check_node_pressure(
                     status="PASS",
                     detail=(
                         f"Requested resources within {max_request_pct:.0f}% threshold "
-                        f"(CPU: {item.cpu_request_pct:.1f}%, memory: {item.memory_request_pct:.1f}%)."
+                        f"(CPU: {item.cpu_request_pct:.1f}%, "
+                        f"memory: {item.memory_request_pct:.1f}%)."
                     ),
                     category="finops",
                 )
@@ -630,9 +632,7 @@ def run_finops_checks(
     spot_summary = compute_spot_share(snapshot.ec2_instances)
 
     instance_type_counts = dict(sorted(Counter(n.instance_type for n in inventory).items()))
-    nodepool_counts = dict(
-        sorted(Counter(n.nodepool or "unmanaged" for n in inventory).items())
-    )
+    nodepool_counts = dict(sorted(Counter(n.nodepool or "unmanaged" for n in inventory).items()))
 
     results: list[Result] = []
     results.extend(check_karpenter_adoption(snapshot.nodes, expect_karpenter=expect_karpenter))

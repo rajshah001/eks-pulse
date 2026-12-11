@@ -194,9 +194,7 @@ def collect_live(
         try:
             json.loads(completed.stdout)
         except json.JSONDecodeError as exc:
-            raise ValueError(
-                f"Command {' '.join(argv)} did not return valid JSON: {exc}"
-            ) from exc
+            raise ValueError(f"Command {' '.join(argv)} did not return valid JSON: {exc}") from exc
 
         (destination / filename).write_text(completed.stdout, encoding="utf-8")
 
