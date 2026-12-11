@@ -533,4 +533,5 @@ def render_table(
         findings_table.add_row("PASS", "-", "-", "-", "All checks passed.")
     console.print(findings_table)
 
-    return console.export_text()
+    lines = [line.rstrip() for line in console.export_text().splitlines()]
+    return "\n".join(lines) + "\n"
