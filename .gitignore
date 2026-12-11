@@ -1,0 +1,29 @@
+# Virtual environments
+.venv/
+venv/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Tool caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Generated scorecard reports
+report.html
+eks-pulse-report.html
+*.scorecard.html
+
+# OS & editor files
+.DS_Store
+.vscode/
+.idea/
