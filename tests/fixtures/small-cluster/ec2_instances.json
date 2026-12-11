@@ -1,0 +1,24 @@
+{
+  "Reservations": [
+    {
+      "ReservationId": "r-00000000000000001",
+      "Instances": [
+        {
+          "InstanceId": "i-00000000000000001",
+          "InstanceType": "m6i.large",
+          "InstanceLifecycle": "spot",
+          "State": {
+            "Name": "running"
+          }
+        },
+        {
+          "InstanceId": "i-00000000000000002",
+          "InstanceType": "m5.large",
+          "State": {
+            "Name": "running"
+          }
+        }
+      ]
+    }
+  ]
+}

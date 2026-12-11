@@ -1,0 +1,83 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "name": "api-server-clean",
+        "namespace": "payments"
+      },
+      "spec": {
+        "nodeName": "ip-10-0-1-10.ec2.internal",
+        "serviceAccountName": "api-server-sa",
+        "automountServiceAccountToken": false,
+        "hostNetwork": false,
+        "hostPID": false,
+        "hostIPC": false,
+        "securityContext": {
+          "runAsNonRoot": true,
+          "runAsUser": 1000
+        },
+        "containers": [
+          {
+            "name": "api",
+            "image": "example.invalid/payments-api:1.0.0",
+            "securityContext": {
+              "privileged": false,
+              "allowPrivilegeEscalation": false,
+              "runAsNonRoot": true,
+              "runAsUser": 1000
+            },
+            "resources": {
+              "requests": {
+                "cpu": "500m",
+                "memory": "1Gi"
+              },
+              "limits": {
+                "cpu": "1000m",
+                "memory": "2Gi"
+              }
+            }
+          }
+        ]
+      },
+      "status": {
+        "phase": "Running"
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "name": "debug-agent-fail",
+        "namespace": "legacy"
+      },
+      "spec": {
+        "nodeName": "ip-10-0-2-20.ec2.internal",
+        "serviceAccountName": "default",
+        "hostNetwork": true,
+        "hostPID": true,
+        "containers": [
+          {
+            "name": "agent",
+            "image": "example.invalid/debug-agent:0.1.0",
+            "securityContext": {
+              "privileged": true
+            },
+            "resources": {
+              "requests": {
+                "cpu": "950m",
+                "memory": "1900Mi"
+              }
+            }
+          }
+        ]
+      },
+      "status": {
+        "phase": "Running"
+      }
+    }
+  ]
+}
