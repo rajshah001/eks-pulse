@@ -48,6 +48,58 @@ def test_collect_dir_allows_missing_optional_ec2_file(tmp_path: Path) -> None:
     assert snapshot.pods == []
 
 
+def _write_required_manifests(directory: Path) -> None:
+    """Write empty versions of every required manifest file into ``directory``."""
+    empty_list = json.dumps({"apiVersion": "v1", "kind": "List", "items": []})
+    for filename, _ in LIVE_COMMANDS:
+        (directory / filename).write_text(empty_list, encoding="utf-8")
+
+
+def test_collect_dir_loads_optional_network_policies_file(tmp_path: Path) -> None:
+    _write_required_manifests(tmp_path)
+    policy = {
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {"name": "default-deny", "namespace": "payments"},
+        "spec": {"podSelector": {}, "policyTypes": ["Ingress"]},
+    }
+    policies_path = tmp_path / "networkpolicies.json"
+
+    policies_path.write_text(
+        json.dumps({"apiVersion": "v1", "kind": "List", "items": [policy]}),
+        encoding="utf-8",
+    )
+    snapshot = collect_dir(tmp_path)
+    assert snapshot.network_policies == [policy]
+
+    # A bare JSON array is accepted as well, matching the other Kubernetes manifests.
+    policies_path.write_text(json.dumps([policy]), encoding="utf-8")
+    assert collect_dir(tmp_path).network_policies == [policy]
+
+
+def test_collect_dir_allows_missing_optional_network_policies_file(tmp_path: Path) -> None:
+    _write_required_manifests(tmp_path)
+
+    snapshot = collect_dir(tmp_path)
+    assert snapshot.network_policies is None
+
+
+def test_collect_dir_rejects_malformed_network_policies_file(tmp_path: Path) -> None:
+    _write_required_manifests(tmp_path)
+    policies_path = tmp_path / "networkpolicies.json"
+
+    policies_path.write_text("{not json", encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid JSON in"):
+        collect_dir(tmp_path)
+
+    policies_path.write_text(
+        json.dumps({"apiVersion": "v1", "kind": "List", "items": {}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="'items' must be a JSON array"):
+        collect_dir(tmp_path)
+
+
 def test_collect_live_runs_readonly_kubectl_commands_without_shell(tmp_path: Path) -> None:
     empty_list = json.dumps({"apiVersion": "v1", "kind": "List", "items": []})
     fake_completed = MagicMock(spec=subprocess.CompletedProcess)
