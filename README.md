@@ -121,6 +121,14 @@ To include EC2 Spot share scoring in an offline snapshot directory, save AWS EC2
 aws ec2 describe-instances --output json > snapshot-dir/ec2_instances.json
 ```
 
+To include NetworkPolicy coverage scoring (`SEC-009`) in an offline snapshot directory, save the cluster's NetworkPolicies alongside those files as `networkpolicies.json`:
+
+```bash
+kubectl get networkpolicies -A -o json > snapshot-dir/networkpolicies.json
+```
+
+When `networkpolicies.json` is absent, `SEC-009` is skipped: it emits no results and does not affect the score or the exit code. `--live` does not collect this file, so a live-only scan always skips `SEC-009`. To score it against a live cluster, save the file into the `--input-dir` that `--live` wrote its manifests to and re-scan that directory offline.
+
 Note: live cluster execution is verified in the test suite only by mocking `subprocess.run`; it has not been run against a live EKS cluster during build verification.
 
 ## Checks and Scoring
@@ -137,6 +145,7 @@ Each check result is weighted by severity (`CRITICAL=4`, `HIGH=3`, `MEDIUM=2`, `
 | `SEC-006` | Security | `MEDIUM` | Pod uses the `default` ServiceAccount without `automountServiceAccountToken: false` |
 | `SEC-007` | Security | `MEDIUM` | Namespace is missing the `pod-security.kubernetes.io/enforce` label (`WARN` if set to `privileged`) |
 | `SEC-008` | Security | `CRITICAL` | `ClusterRoleBinding` grants `cluster-admin` or `system:masters` to a non-system subject |
+| `SEC-009` | Security | `MEDIUM` | Non-terminal pod is not selected by any ingress `NetworkPolicy` in its namespace; an empty `podSelector` selects every pod in the namespace and egress-only policies do not count (when `networkpolicies.json` is provided) |
 | `FIN-001` | FinOps | `MEDIUM` | No node carries a `karpenter.sh/nodepool` label when `--expect-karpenter` is enabled |
 | `FIN-002` | FinOps | `MEDIUM` | Active EC2 Spot instance share is below the `60%` threshold (when `ec2_instances.json` is provided) |
 | `FIN-003` | FinOps | `HIGH` | Node requested CPU or memory exceeds `90%` of `status.allocatable` |
@@ -150,6 +159,7 @@ Each check result is weighted by severity (`CRITICAL=4`, `HIGH=3`, `MEDIUM=2`, `
 - **Kubelet data comes from the Node object**: kubelet version skew and allocatable capacity are read from `Node.status.nodeInfo.kubeletVersion` and `Node.status.allocatable`, not queried from kubelet endpoints.
 - **Requests-based right-sizing hints**: node CPU and memory percentages compare active pod `resources.requests` against node `status.allocatable`, not real-time utilization metrics from Metrics Server or Prometheus.
 - **Optional EC2 Spot data**: Spot share is only evaluated when an `ec2_instances.json` file from `aws ec2 describe-instances --output json` is present in `--input-dir`.
+- **Optional NetworkPolicy data**: `SEC-009` is only evaluated when a `networkpolicies.json` file from `kubectl get networkpolicies -A -o json` is present in `--input-dir`. It understands only `networking.k8s.io` `NetworkPolicy` objects: CNI-specific policy CRDs (Calico, Cilium, Antrea, `AdminNetworkPolicy`) do not count toward coverage. Every non-terminal pod is evaluated, including host-network pods and pods in `kube-system`.
 
 ## License
 

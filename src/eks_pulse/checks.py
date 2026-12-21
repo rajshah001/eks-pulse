@@ -22,6 +22,8 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _SYSTEM_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease"})
 _ENFORCE_LABEL = "pod-security.kubernetes.io/enforce"
 _VALID_SAFE_PSA_LEVELS = frozenset({"baseline", "restricted"})
+_TERMINAL_POD_PHASES = frozenset({"Succeeded", "Failed"})
+_INGRESS_POLICY_TYPE = "Ingress"
 
 
 @dataclass(frozen=True)
@@ -56,6 +58,11 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "security",
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
+    ),
+    "SEC-009": (
+        "security",
+        "MEDIUM",
+        "Pod not selected by any ingress NetworkPolicy",
     ),
     "FIN-001": (
         "finops",
@@ -556,6 +563,144 @@ def check_cluster_admin_bindings(
     return results
 
 
+def _applies_to_ingress(spec: dict[str, Any]) -> bool:
+    """Return True when a NetworkPolicy spec isolates ingress for the pods it selects.
+
+    Kubernetes defaults an omitted or empty ``policyTypes`` to include ``Ingress``, so
+    only an explicit list that omits it (an egress-only policy) is excluded here.
+    """
+    policy_types = spec.get("policyTypes")
+    if policy_types is None:
+        return True
+    if not isinstance(policy_types, list):
+        return False
+    return not policy_types or _INGRESS_POLICY_TYPE in policy_types
+
+
+def _pod_labels(pod: dict[str, Any]) -> dict[str, str]:
+    """Return a pod's string-valued labels; any other value is treated as absent."""
+    raw_labels = _as_dict(_as_dict(pod.get("metadata")).get("labels"))
+    return {k: v for k, v in raw_labels.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def _requirement_matches(expression: Any, labels: dict[str, str]) -> bool:
+    """Evaluate one ``matchExpressions`` requirement against a pod's labels.
+
+    Mirrors Kubernetes label requirements, including ``NotIn`` matching pods that lack
+    the key. A requirement that cannot be evaluated (malformed shape or unsupported
+    operator) is never satisfied.
+    """
+    if not isinstance(expression, dict):
+        return False
+    key = expression.get("key")
+    operator = expression.get("operator")
+    if not isinstance(key, str) or not isinstance(operator, str):
+        return False
+
+    if operator == "Exists":
+        return key in labels
+    if operator == "DoesNotExist":
+        return key not in labels
+
+    values = expression.get("values")
+    if not isinstance(values, list) or not values:
+        return False
+    if operator == "In":
+        return key in labels and labels[key] in values
+    if operator == "NotIn":
+        return key not in labels or labels[key] not in values
+    return False
+
+
+def _label_selector_matches(selector: Any, labels: dict[str, str]) -> bool:
+    """Return True when a NetworkPolicy ``podSelector`` matches a pod's labels.
+
+    ``matchLabels`` and ``matchExpressions`` requirements are ANDed, and an empty
+    selector ``{}`` matches every pod in the policy's namespace. The API server always
+    writes ``spec.podSelector`` on a NetworkPolicy, so anything that is not a
+    well-formed selector object matches nothing: a malformed policy never grants
+    coverage.
+    """
+    if not isinstance(selector, dict):
+        return False
+
+    match_labels = selector.get("matchLabels")
+    if match_labels is None:
+        match_labels = {}
+    if not isinstance(match_labels, dict):
+        return False
+    for key, value in match_labels.items():
+        if key not in labels or labels[key] != value:
+            return False
+
+    match_expressions = selector.get("matchExpressions")
+    if match_expressions is None:
+        return True
+    if not isinstance(match_expressions, list):
+        return False
+    return all(_requirement_matches(expression, labels) for expression in match_expressions)
+
+
+def check_network_policy_coverage(
+    pods: list[dict[str, Any]],
+    network_policies: list[dict[str, Any]] | None,
+) -> list[Result]:
+    """SEC-009: Flag non-terminal pods that no ingress NetworkPolicy selects.
+
+    A NetworkPolicy only covers pods in its own namespace, and only ingress policies
+    isolate inbound traffic. ``network_policies`` is ``None`` when ``networkpolicies.json``
+    was not supplied, in which case the check is skipped (no results) rather than failed.
+    """
+    if network_policies is None:
+        return []
+
+    selectors_by_namespace: dict[str, list[Any]] = {}
+    for policy in network_policies:
+        spec = _as_dict(policy.get("spec"))
+        if not _applies_to_ingress(spec):
+            continue
+        namespace = sanitize_name(
+            _as_dict(policy.get("metadata")).get("namespace"), fallback="default"
+        )
+        selectors_by_namespace.setdefault(namespace, []).append(spec.get("podSelector"))
+
+    results: list[Result] = []
+    for pod in pods:
+        phase = _as_dict(pod.get("status")).get("phase")
+        if isinstance(phase, str) and phase in _TERMINAL_POD_PHASES:
+            continue
+
+        namespace, pod_name, _ = _pod_meta(pod)
+        resource_id = format_resource_id(namespace, pod_name)
+        labels = _pod_labels(pod)
+        selectors = selectors_by_namespace.get(namespace, ())
+        selecting = sum(1 for selector in selectors if _label_selector_matches(selector, labels))
+        if selecting:
+            policy_noun = "NetworkPolicy" if selecting == 1 else "NetworkPolicies"
+            results.append(
+                Result(
+                    check_id="SEC-009",
+                    severity="MEDIUM",
+                    resource=resource_id,
+                    status="PASS",
+                    detail=f"Pod is selected by {selecting} ingress {policy_noun}.",
+                    category="security",
+                )
+            )
+        else:
+            results.append(
+                Result(
+                    check_id="SEC-009",
+                    severity="MEDIUM",
+                    resource=resource_id,
+                    status="FAIL",
+                    detail="Pod is not selected by any ingress NetworkPolicy.",
+                    category="security",
+                )
+            )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +712,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_network_policy_coverage(snapshot.pods, snapshot.network_policies))
     return results
