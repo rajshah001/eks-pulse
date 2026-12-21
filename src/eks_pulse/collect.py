@@ -26,19 +26,25 @@ LIVE_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 EC2_FILENAME = "ec2_instances.json"
+NETWORK_POLICIES_FILENAME = "networkpolicies.json"
 
 _VALID_CONTEXT_RE = re.compile(r"^[A-Za-z0-9._:/@-]+$")
 
 
 @dataclass(frozen=True)
 class ClusterSnapshot:
-    """Parsed Kubernetes manifests and optional EC2 instance inventory."""
+    """Parsed Kubernetes manifests plus optional EC2 inventory and NetworkPolicy list.
+
+    ``ec2_instances`` and ``network_policies`` are ``None`` when their optional input
+    files are absent, which skips the checks that depend on them.
+    """
 
     pods: list[dict[str, Any]]
     nodes: list[dict[str, Any]]
     namespaces: list[dict[str, Any]]
     cluster_role_bindings: list[dict[str, Any]]
     ec2_instances: list[dict[str, Any]] | None = None
+    network_policies: list[dict[str, Any]] | None = None
 
 
 def _parse_k8s_list(data: Any, source: Path) -> list[dict[str, Any]]:
@@ -111,7 +117,7 @@ def _load_json_file(file_path: Path) -> Any:
 
 
 def collect_dir(path: str | Path) -> ClusterSnapshot:
-    """Load saved Kubernetes manifests (and optional EC2 JSON) from a directory."""
+    """Load saved Kubernetes manifests (and optional EC2/NetworkPolicy JSON) from a directory."""
     directory = Path(path)
     if not directory.exists():
         raise FileNotFoundError(f"Input directory does not exist: {directory}")
@@ -132,12 +138,19 @@ def collect_dir(path: str | Path) -> ClusterSnapshot:
         ec2_data = _load_json_file(ec2_path)
         ec2_instances = _parse_ec2_instances(ec2_data, ec2_path)
 
+    network_policies: list[dict[str, Any]] | None = None
+    network_policies_path = directory / NETWORK_POLICIES_FILENAME
+    if network_policies_path.is_file():
+        network_policies_data = _load_json_file(network_policies_path)
+        network_policies = _parse_k8s_list(network_policies_data, network_policies_path)
+
     return ClusterSnapshot(
         pods=manifests["pods.json"],
         nodes=manifests["nodes.json"],
         namespaces=manifests["namespaces.json"],
         cluster_role_bindings=manifests["clusterrolebindings.json"],
         ec2_instances=ec2_instances,
+        network_policies=network_policies,
     )
 
 

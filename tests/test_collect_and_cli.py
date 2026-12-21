@@ -48,6 +48,58 @@ def test_collect_dir_allows_missing_optional_ec2_file(tmp_path: Path) -> None:
     assert snapshot.pods == []
 
 
+def _write_required_manifests(directory: Path) -> None:
+    """Write empty versions of every required manifest file into ``directory``."""
+    empty_list = json.dumps({"apiVersion": "v1", "kind": "List", "items": []})
+    for filename, _ in LIVE_COMMANDS:
+        (directory / filename).write_text(empty_list, encoding="utf-8")
+
+
+def test_collect_dir_loads_optional_network_policies_file(tmp_path: Path) -> None:
+    _write_required_manifests(tmp_path)
+    policy = {
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {"name": "default-deny", "namespace": "payments"},
+        "spec": {"podSelector": {}, "policyTypes": ["Ingress"]},
+    }
+    policies_path = tmp_path / "networkpolicies.json"
+
+    policies_path.write_text(
+        json.dumps({"apiVersion": "v1", "kind": "List", "items": [policy]}),
+        encoding="utf-8",
+    )
+    snapshot = collect_dir(tmp_path)
+    assert snapshot.network_policies == [policy]
+
+    # A bare JSON array is accepted as well, matching the other Kubernetes manifests.
+    policies_path.write_text(json.dumps([policy]), encoding="utf-8")
+    assert collect_dir(tmp_path).network_policies == [policy]
+
+
+def test_collect_dir_allows_missing_optional_network_policies_file(tmp_path: Path) -> None:
+    _write_required_manifests(tmp_path)
+
+    snapshot = collect_dir(tmp_path)
+    assert snapshot.network_policies is None
+
+
+def test_collect_dir_rejects_malformed_network_policies_file(tmp_path: Path) -> None:
+    _write_required_manifests(tmp_path)
+    policies_path = tmp_path / "networkpolicies.json"
+
+    policies_path.write_text("{not json", encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid JSON in"):
+        collect_dir(tmp_path)
+
+    policies_path.write_text(
+        json.dumps({"apiVersion": "v1", "kind": "List", "items": {}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="'items' must be a JSON array"):
+        collect_dir(tmp_path)
+
+
 def test_collect_live_runs_readonly_kubectl_commands_without_shell(tmp_path: Path) -> None:
     empty_list = json.dumps({"apiVersion": "v1", "kind": "List", "items": []})
     fake_completed = MagicMock(spec=subprocess.CompletedProcess)
@@ -197,3 +249,136 @@ def test_end_to_end_html_contains_overall_score_and_all_fail_resources(tmp_path:
     assert "<link" not in html_text.lower()
     assert "http://" not in html_text.lower()
     assert "https://" not in html_text.lower()
+
+
+def _write_clean_snapshot(directory: Path) -> None:
+    """Write a snapshot whose single Running pod passes every other security check."""
+    _write_required_manifests(directory)
+    pod = {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "api", "namespace": "payments", "labels": {"app": "api"}},
+        "spec": {
+            "serviceAccountName": "api-sa",
+            "automountServiceAccountToken": False,
+            "securityContext": {"runAsNonRoot": True},
+            "containers": [
+                {
+                    "name": "api",
+                    "securityContext": {
+                        "privileged": False,
+                        "allowPrivilegeEscalation": False,
+                    },
+                    "resources": {"limits": {"cpu": "500m", "memory": "256Mi"}},
+                }
+            ],
+        },
+        "status": {"phase": "Running"},
+    }
+    namespace = {
+        "apiVersion": "v1",
+        "kind": "Namespace",
+        "metadata": {
+            "name": "payments",
+            "labels": {"pod-security.kubernetes.io/enforce": "restricted"},
+        },
+    }
+    (directory / "pods.json").write_text(json.dumps({"items": [pod]}), encoding="utf-8")
+    (directory / "namespaces.json").write_text(
+        json.dumps({"items": [namespace]}),
+        encoding="utf-8",
+    )
+
+
+def _write_network_policies(directory: Path, policies: list[dict]) -> None:
+    (directory / "networkpolicies.json").write_text(
+        json.dumps({"apiVersion": "v1", "kind": "List", "items": policies}),
+        encoding="utf-8",
+    )
+
+
+def _scan_json(directory: Path) -> tuple[int, dict]:
+    """Scan ``directory`` as JSON behind a 100% gate and return (exit_code, payload)."""
+    res = runner.invoke(
+        app,
+        ["scan", "--input-dir", str(directory), "--format", "json", "--min-score", "100"],
+    )
+    assert res.exit_code in (0, 2), res.output
+    return res.exit_code, json.loads(res.stdout)
+
+
+def _sec009_results(payload: dict) -> list[dict]:
+    return [r for r in payload["results"] if r["check_id"] == "SEC-009"]
+
+
+def test_cli_skips_sec009_when_network_policies_file_is_missing(tmp_path: Path) -> None:
+    _write_clean_snapshot(tmp_path)
+
+    exit_code, payload = _scan_json(tmp_path)
+
+    assert _sec009_results(payload) == []
+    # A missing file skips the check instead of failing it: the gate still passes.
+    assert payload["overall_score"] == 100.0
+    assert payload["gate_passed"] is True
+    assert exit_code == 0
+
+
+def test_cli_sec009_passes_when_ingress_policy_selects_pod(tmp_path: Path) -> None:
+    _write_clean_snapshot(tmp_path)
+    _write_network_policies(
+        tmp_path,
+        [
+            {
+                "metadata": {"name": "allow-api", "namespace": "payments"},
+                "spec": {
+                    "podSelector": {"matchLabels": {"app": "api"}},
+                    "policyTypes": ["Ingress"],
+                },
+            }
+        ],
+    )
+
+    exit_code, payload = _scan_json(tmp_path)
+
+    sec009 = _sec009_results(payload)
+    assert [(r["resource"], r["status"]) for r in sec009] == [("payments/api", "PASS")]
+    assert sec009[0]["severity"] == "MEDIUM"
+    assert sec009[0]["category"] == "security"
+    assert payload["overall_score"] == 100.0
+    assert exit_code == 0
+
+
+def test_cli_sec009_fails_when_no_ingress_policy_selects_pod(tmp_path: Path) -> None:
+    _write_clean_snapshot(tmp_path)
+    _write_network_policies(
+        tmp_path,
+        [
+            {
+                "metadata": {"name": "egress-only", "namespace": "payments"},
+                "spec": {
+                    "podSelector": {"matchLabels": {"app": "api"}},
+                    "policyTypes": ["Egress"],
+                },
+            }
+        ],
+    )
+
+    exit_code, payload = _scan_json(tmp_path)
+
+    sec009 = _sec009_results(payload)
+    assert [(r["resource"], r["status"]) for r in sec009] == [("payments/api", "FAIL")]
+    assert "not selected by any ingress NetworkPolicy" in sec009[0]["detail"]
+    # One failed MEDIUM check costs 2 of 21 weight units: 19/21 = 90.5%.
+    assert payload["overall_score"] == 90.5
+    assert payload["gate_passed"] is False
+    assert exit_code == 2
+
+    # The finding reaches the HTML scorecard under its registered description.
+    html_res = runner.invoke(
+        app,
+        ["scan", "--input-dir", str(tmp_path), "--format", "html", "--min-score", "100"],
+    )
+    assert html_res.exit_code == 2
+    assert "90.5%" in html_res.stdout
+    assert "Pod not selected by any ingress NetworkPolicy" in html_res.stdout
+    assert "payments/api" in html_res.stdout

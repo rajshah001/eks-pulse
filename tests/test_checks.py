@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 from eks_pulse.checks import (
+    CHECK_DESCRIPTIONS,
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
     check_default_service_account,
     check_host_namespaces,
     check_namespace_pod_security,
+    check_network_policy_coverage,
     check_privileged_containers,
     check_resource_limits,
     check_run_as_non_root,
     format_resource_id,
+    run_security_checks,
     sanitize_name,
     sanitize_text,
 )
+from eks_pulse.collect import ClusterSnapshot
 
 
 def _pod(
@@ -301,3 +305,201 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-009: Ingress NetworkPolicy coverage ---
+
+
+def _live_pod(
+    name: str,
+    namespace: str = "prod",
+    labels: dict | None = None,
+    phase: str = "Running",
+) -> dict:
+    metadata: dict = {"name": name, "namespace": namespace}
+    if labels:
+        metadata["labels"] = labels
+    return {"metadata": metadata, "spec": {}, "status": {"phase": phase}}
+
+
+def _network_policy(
+    spec: dict | None = None,
+    namespace: str = "prod",
+    name: str = "policy",
+) -> dict:
+    return {
+        "metadata": {"name": name, "namespace": namespace},
+        "spec": spec if spec is not None else {"podSelector": {}},
+    }
+
+
+def test_sec009_network_policy_coverage_both_outcomes() -> None:
+    policies = [
+        _network_policy(
+            spec={"podSelector": {"matchLabels": {"app": "api"}}, "policyTypes": ["Ingress"]}
+        ),
+        _network_policy(namespace="staging", name="default-deny"),
+    ]
+    pods = [
+        _live_pod("api-1", labels={"app": "api", "tier": "backend"}),
+        _live_pod("other-value", labels={"app": "web"}),
+        _live_pod("unlabelled"),
+        _live_pod("worker", namespace="staging"),
+        _live_pod("orphan", namespace="dev", labels={"app": "api"}),
+    ]
+    results = check_network_policy_coverage(pods, policies)
+    by_res = {r.resource: r for r in results}
+
+    assert len(results) == 5
+    passed = by_res["prod/api-1"]
+    assert passed.check_id == "SEC-009"
+    assert passed.severity == "MEDIUM"
+    assert passed.category == "security"
+    assert passed.status == "PASS"
+    assert passed.detail == "Pod is selected by 1 ingress NetworkPolicy."
+    # An empty podSelector covers every pod in the policy's namespace.
+    assert by_res["staging/worker"].status == "PASS"
+    assert by_res["prod/other-value"].status == "FAIL"
+    assert by_res["prod/unlabelled"].status == "FAIL"
+    # A policy never covers pods outside its own namespace.
+    assert by_res["dev/orphan"].status == "FAIL"
+    assert by_res["dev/orphan"].detail == "Pod is not selected by any ingress NetworkPolicy."
+
+
+def test_sec009_counts_every_selecting_policy() -> None:
+    policies = [
+        _network_policy(spec={"podSelector": {"matchLabels": {"app": "api"}}}, name="allow-api"),
+        _network_policy(name="deny-all"),
+    ]
+    results = check_network_policy_coverage([_live_pod("api", labels={"app": "api"})], policies)
+    assert results[0].status == "PASS"
+    assert results[0].detail == "Pod is selected by 2 ingress NetworkPolicies."
+
+
+def test_sec009_skipped_without_policies_and_for_terminal_pods() -> None:
+    # No networkpolicies.json supplied: the check is skipped, never failed.
+    assert check_network_policy_coverage([_live_pod("api")], None) == []
+
+    # A supplied-but-empty policy list leaves every non-terminal pod uncovered.
+    # Succeeded/Failed pods are terminal and are not evaluated at all.
+    pods = [
+        _live_pod("running"),
+        _live_pod("pending", phase="Pending"),
+        _live_pod("done", phase="Succeeded"),
+        _live_pod("crashed", phase="Failed"),
+    ]
+    results = check_network_policy_coverage(pods, [])
+    assert [(r.resource, r.status) for r in results] == [
+        ("prod/running", "FAIL"),
+        ("prod/pending", "FAIL"),
+    ]
+
+
+def test_sec009_counts_only_ingress_policies() -> None:
+    pods = [_live_pod("api", labels={"app": "api"})]
+
+    def _statuses(spec: dict) -> list[str]:
+        policies = [_network_policy(spec=spec)]
+        return [r.status for r in check_network_policy_coverage(pods, policies)]
+
+    matching = {"matchLabels": {"app": "api"}}
+    # An egress-only policy does not isolate ingress traffic.
+    assert _statuses({"podSelector": matching, "policyTypes": ["Egress"]}) == ["FAIL"]
+    assert _statuses({"podSelector": matching, "policyTypes": ["Ingress"]}) == ["PASS"]
+    assert _statuses({"podSelector": matching, "policyTypes": ["Egress", "Ingress"]}) == ["PASS"]
+    # policyTypes defaults to Ingress when omitted or empty, even with egress rules.
+    assert _statuses({"podSelector": matching}) == ["PASS"]
+    assert _statuses({"podSelector": matching, "policyTypes": []}) == ["PASS"]
+    assert _statuses({"podSelector": matching, "egress": [{}]}) == ["PASS"]
+
+
+def test_sec009_honours_match_labels_and_match_expressions() -> None:
+    def _status(labels: dict | None, selector: dict) -> str:
+        policies = [_network_policy(spec={"podSelector": selector})]
+        results = check_network_policy_coverage([_live_pod("app", labels=labels)], policies)
+        return results[0].status
+
+    in_backend = {"key": "tier", "operator": "In", "values": ["backend", "api"]}
+    not_in_legacy = {"key": "tier", "operator": "NotIn", "values": ["legacy"]}
+    tier_exists = {"key": "tier", "operator": "Exists"}
+    tier_absent = {"key": "tier", "operator": "DoesNotExist"}
+
+    assert _status({"tier": "backend"}, {"matchExpressions": [in_backend]}) == "PASS"
+    assert _status({"tier": "frontend"}, {"matchExpressions": [in_backend]}) == "FAIL"
+    assert _status({"tier": "backend"}, {"matchExpressions": [not_in_legacy]}) == "PASS"
+    # NotIn also matches pods that lack the key, as in Kubernetes label semantics.
+    assert _status(None, {"matchExpressions": [not_in_legacy]}) == "PASS"
+    assert _status({"tier": "legacy"}, {"matchExpressions": [not_in_legacy]}) == "FAIL"
+    assert _status({"tier": "backend"}, {"matchExpressions": [tier_exists]}) == "PASS"
+    assert _status(None, {"matchExpressions": [tier_exists]}) == "FAIL"
+    assert _status(None, {"matchExpressions": [tier_absent]}) == "PASS"
+    assert _status({"tier": "backend"}, {"matchExpressions": [tier_absent]}) == "FAIL"
+
+    # Every matchLabels entry must match; matchLabels and matchExpressions are ANDed.
+    two_labels = {"matchLabels": {"app": "api", "tier": "backend"}}
+    assert _status({"app": "api", "tier": "backend", "extra": "ignored"}, two_labels) == "PASS"
+    assert _status({"app": "api"}, two_labels) == "FAIL"
+
+    combined = {"matchLabels": {"app": "api"}, "matchExpressions": [in_backend]}
+    assert _status({"app": "api", "tier": "backend"}, combined) == "PASS"
+    assert _status({"app": "api", "tier": "frontend"}, combined) == "FAIL"
+    assert _status({"app": "web", "tier": "backend"}, combined) == "FAIL"
+
+
+def test_sec009_malformed_policies_and_pods_never_grant_coverage_or_crash() -> None:
+    def _status(pod: dict, spec: dict) -> str:
+        policies = [_network_policy(spec=spec)]
+        return check_network_policy_coverage([pod], policies)[0].status
+
+    labelled = _live_pod("api", labels={"app": "api"})
+    broken_selectors = [
+        None,
+        "app=api",
+        ["app", "api"],
+        {"matchLabels": "app=api"},
+        {"matchLabels": {"app": None}},
+        {"matchExpressions": "app in (api)"},
+        {"matchExpressions": [["app", "In", ["api"]]]},
+        {"matchExpressions": [{"key": ["app"], "operator": "In", "values": ["api"]}]},
+        {"matchExpressions": [{"key": "app", "operator": ["In"], "values": ["api"]}]},
+        {"matchExpressions": [{"key": "app", "operator": "Gt", "values": ["1"]}]},
+        {"matchExpressions": [{"key": "app", "operator": "In", "values": "api"}]},
+        {"matchExpressions": [{"key": "app", "operator": "In", "values": []}]},
+        {"matchExpressions": [{"key": "app", "operator": "NotIn"}]},
+        {"matchExpressions": [{"key": "app", "operator": "In", "values": [None]}]},
+    ]
+    for selector in broken_selectors:
+        assert _status(labelled, {"podSelector": selector}) == "FAIL", selector
+
+    for policy_types in ["Ingress", {"Ingress": True}, 0, True]:
+        assert _status(labelled, {"podSelector": {}, "policyTypes": policy_types}) == "FAIL"
+
+    # Pods with malformed labels or phase are still evaluated and never crash the check.
+    string_labels = {"metadata": {"name": "p", "namespace": "prod", "labels": "app=api"}}
+    list_valued_label = {"metadata": {"name": "p", "namespace": "prod", "labels": {"app": ["api"]}}}
+    by_label = {"podSelector": {"matchLabels": {"app": "api"}}}
+    assert _status(string_labels, by_label) == "FAIL"
+    assert _status(list_valued_label, by_label) == "FAIL"
+    unhashable_phase = {"metadata": {"name": "p", "namespace": "prod"}, "status": {"phase": []}}
+    assert _status(unhashable_phase, {"podSelector": {}}) == "PASS"
+
+
+def test_run_security_checks_registers_sec009_only_when_policies_are_supplied() -> None:
+    assert CHECK_DESCRIPTIONS["SEC-009"][:2] == ("security", "MEDIUM")
+    assert "ingress NetworkPolicy" in CHECK_DESCRIPTIONS["SEC-009"][2]
+
+    def _snapshot(network_policies: list[dict] | None) -> ClusterSnapshot:
+        return ClusterSnapshot(
+            pods=[_live_pod("api", labels={"app": "api"})],
+            nodes=[],
+            namespaces=[],
+            cluster_role_bindings=[],
+            network_policies=network_policies,
+        )
+
+    def _sec009_statuses(snapshot: ClusterSnapshot) -> list[str]:
+        return [r.status for r in run_security_checks(snapshot) if r.check_id == "SEC-009"]
+
+    assert _sec009_statuses(_snapshot(None)) == []
+    assert _sec009_statuses(_snapshot([])) == ["FAIL"]
+    assert _sec009_statuses(_snapshot([_network_policy()])) == ["PASS"]
