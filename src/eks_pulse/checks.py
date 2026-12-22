@@ -57,6 +57,7 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
     ),
+    "SEC-014": ("security", "HIGH", "Container binds a host port"),
     "FIN-001": (
         "finops",
         "MEDIUM",
@@ -556,6 +557,56 @@ def check_cluster_admin_bindings(
     return results
 
 
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _bound_host_ports(container: dict[str, Any], spec: dict[str, Any]) -> list[int]:
+    """Return host ports a container binds.
+
+    hostPort == containerPort on a hostNetwork pod is API defaulting, not an explicit bind.
+    """
+    host_network = spec.get("hostNetwork") is True
+    bound: list[int] = []
+    for port in _as_list(container.get("ports")):
+        if not isinstance(port, dict):
+            continue
+        host_port = port.get("hostPort")
+        container_port = port.get("containerPort")
+        if not _is_int(host_port) or host_port == 0:
+            continue
+        if host_network and _is_int(container_port) and host_port == container_port:
+            continue
+        bound.append(host_port)
+    return bound
+
+
+def check_host_ports(pods: list[dict[str, Any]]) -> list[Result]:
+    """SEC-014: Flag containers that bind a host port."""
+    results: list[Result] = []
+    for pod in pods:
+        for resource_id, container, spec in _iter_pod_containers(pod):
+            bound = _bound_host_ports(container, spec)
+            if bound:
+                status: Status = "FAIL"
+                label = "host port" if len(bound) == 1 else "host ports"
+                detail = f"Container binds {label} {', '.join(str(port) for port in bound)}."
+            else:
+                status = "PASS"
+                detail = "Container does not bind a host port."
+            results.append(
+                Result(
+                    check_id="SEC-014",
+                    severity="HIGH",
+                    resource=resource_id,
+                    status=status,
+                    detail=detail,
+                    category="security",
+                )
+            )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +618,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_host_ports(snapshot.pods))
     return results
