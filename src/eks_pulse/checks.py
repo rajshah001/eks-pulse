@@ -57,6 +57,7 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
     ),
+    "SEC-012": ("security", "HIGH", "Pod declares a hostPath volume"),
     "FIN-001": (
         "finops",
         "MEDIUM",
@@ -312,6 +313,45 @@ def check_allow_privilege_escalation(pods: list[dict[str, Any]]) -> list[Result]
     return results
 
 
+def check_hostpath_volumes(pods: list[dict[str, Any]]) -> list[Result]:
+    """SEC-012: Flag pods that declare a hostPath volume, whether or not it is mounted."""
+    results: list[Result] = []
+    for pod in pods:
+        namespace, pod_name, spec = _pod_meta(pod)
+        resource_id = format_resource_id(namespace, pod_name)
+        declared: list[str] = []
+        for volume in _as_list(spec.get("volumes")):
+            if isinstance(volume, dict) and "hostPath" in volume:
+                name = sanitize_name(volume.get("name"), fallback="unnamed")
+                path = sanitize_text(_as_dict(volume["hostPath"]).get("path"))
+                declared.append(f"'{name}' at {path}" if path else f"'{name}'")
+
+        if declared:
+            noun = "volume" if len(declared) == 1 else "volumes"
+            results.append(
+                Result(
+                    check_id="SEC-012",
+                    severity="HIGH",
+                    resource=resource_id,
+                    status="FAIL",
+                    detail=f"Pod declares hostPath {noun} {', '.join(declared)}.",
+                    category="security",
+                )
+            )
+        else:
+            results.append(
+                Result(
+                    check_id="SEC-012",
+                    severity="HIGH",
+                    resource=resource_id,
+                    status="PASS",
+                    detail="Pod declares no hostPath volumes.",
+                    category="security",
+                )
+            )
+    return results
+
+
 def check_resource_limits(pods: list[dict[str, Any]]) -> list[Result]:
     """SEC-005: Flag containers without resources.limits (WARN if only CPU or memory is set)."""
     results: list[Result] = []
@@ -563,6 +603,7 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_host_namespaces(snapshot.pods))
     results.extend(check_run_as_non_root(snapshot.pods))
     results.extend(check_allow_privilege_escalation(snapshot.pods))
+    results.extend(check_hostpath_volumes(snapshot.pods))
     results.extend(check_resource_limits(snapshot.pods))
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
