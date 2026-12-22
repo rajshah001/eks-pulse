@@ -57,6 +57,7 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
     ),
+    "SEC-017": ("security", "MEDIUM", "Container does not drop ALL capabilities"),
     "FIN-001": (
         "finops",
         "MEDIUM",
@@ -556,6 +557,48 @@ def check_cluster_admin_bindings(
     return results
 
 
+def check_drop_all_capabilities(pods: list[dict[str, Any]]) -> list[Result]:
+    """SEC-017: Flag containers that do not drop ALL capabilities."""
+    results: list[Result] = []
+    for pod in pods:
+        for resource_id, container, _ in _iter_pod_containers(pod):
+            sec_ctx = _as_dict(container.get("securityContext"))
+            drop = _as_dict(sec_ctx.get("capabilities")).get("drop")
+            if isinstance(drop, list) and "ALL" in drop:
+                results.append(
+                    Result(
+                        check_id="SEC-017",
+                        severity="MEDIUM",
+                        resource=resource_id,
+                        status="PASS",
+                        detail=(
+                            "Container drops ALL capabilities (securityContext.capabilities.drop)."
+                        ),
+                        category="security",
+                    )
+                )
+            else:
+                current = (
+                    ", ".join(sanitize_name(cap) for cap in drop) or "empty"
+                    if isinstance(drop, list)
+                    else "not set"
+                )
+                results.append(
+                    Result(
+                        check_id="SEC-017",
+                        severity="MEDIUM",
+                        resource=resource_id,
+                        status="FAIL",
+                        detail=(
+                            "Container does not drop ALL capabilities "
+                            f"(securityContext.capabilities.drop: {current})."
+                        ),
+                        category="security",
+                    )
+                )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +610,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_drop_all_capabilities(snapshot.pods))
     return results

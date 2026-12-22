@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 from eks_pulse.checks import (
+    CHECK_DESCRIPTIONS,
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
     check_default_service_account,
+    check_drop_all_capabilities,
     check_host_namespaces,
     check_namespace_pod_security,
     check_privileged_containers,
     check_resource_limits,
     check_run_as_non_root,
     format_resource_id,
+    run_security_checks,
     sanitize_name,
     sanitize_text,
 )
+from eks_pulse.collect import ClusterSnapshot
 
 
 def _pod(
@@ -179,6 +183,120 @@ def test_sec004_allow_privilege_escalation_both_outcomes() -> None:
     assert by_res["prod/clean/app"].status == "PASS"
     assert by_res["prod/omitted/app"].status == "FAIL"
     assert by_res["prod/explicit-true/app"].status == "FAIL"
+
+
+# --- SEC-017: capabilities.drop includes ALL ---
+
+
+def test_sec017_drop_all_capabilities_both_outcomes() -> None:
+    pods = [
+        _pod(
+            "drops-all",
+            spec={
+                "containers": [
+                    {"name": "app", "securityContext": {"capabilities": {"drop": ["ALL"]}}},
+                    {
+                        "name": "sidecar",
+                        "securityContext": {"capabilities": {"drop": ["NET_RAW", "ALL"]}},
+                    },
+                ],
+                "initContainers": [
+                    {"name": "setup", "securityContext": {"capabilities": {"drop": ["ALL"]}}}
+                ],
+            },
+        ),
+        _pod(
+            "partial",
+            spec={
+                "containers": [
+                    {
+                        "name": "app",
+                        "securityContext": {"capabilities": {"drop": ["CHOWN", "NET_RAW"]}},
+                    }
+                ]
+            },
+        ),
+        _pod(
+            "empty-drop",
+            spec={
+                "containers": [{"name": "app", "securityContext": {"capabilities": {"drop": []}}}]
+            },
+        ),
+        _pod(
+            "absent-drop",
+            spec={
+                "containers": [
+                    {
+                        "name": "app",
+                        "securityContext": {"capabilities": {"add": ["NET_BIND_SERVICE"]}},
+                    }
+                ]
+            },
+        ),
+        _pod("absent-capabilities", spec={"containers": [{"name": "app"}]}),
+        _pod(
+            "non-list-drop",
+            spec={
+                "containers": [
+                    {"name": "app", "securityContext": {"capabilities": {"drop": "ALL"}}}
+                ]
+            },
+        ),
+        _pod(
+            "unsafe-names",
+            spec={
+                "containers": [
+                    {
+                        "name": "app",
+                        "securityContext": {"capabilities": {"drop": ["NET_RAW\n\x1b[31m", 42]}},
+                    }
+                ]
+            },
+        ),
+    ]
+    results = check_drop_all_capabilities(pods)
+    by_res = {r.resource: r for r in results}
+
+    assert len(results) == len(by_res) == 9
+    assert {r.check_id for r in results} == {"SEC-017"}
+    assert {r.severity for r in results} == {"MEDIUM"}
+    assert {r.category for r in results} == {"security"}
+
+    assert by_res["prod/drops-all/app"].status == "PASS"
+    assert by_res["prod/drops-all/sidecar"].status == "PASS"
+    assert by_res["prod/drops-all/init:setup"].status == "PASS"
+
+    assert by_res["prod/partial/app"].status == "FAIL"
+    assert "CHOWN, NET_RAW" in by_res["prod/partial/app"].detail
+    assert by_res["prod/empty-drop/app"].status == "FAIL"
+    assert "empty" in by_res["prod/empty-drop/app"].detail
+    assert by_res["prod/absent-drop/app"].status == "FAIL"
+    assert "not set" in by_res["prod/absent-drop/app"].detail
+    assert by_res["prod/absent-capabilities/app"].status == "FAIL"
+    assert "not set" in by_res["prod/absent-capabilities/app"].detail
+    assert by_res["prod/non-list-drop/app"].status == "FAIL"
+
+    unsafe = by_res["prod/unsafe-names/app"]
+    assert unsafe.status == "FAIL"
+    assert "NET_RAW" in unsafe.detail
+    assert "\x1b" not in unsafe.detail
+    assert "\n" not in unsafe.detail
+
+
+def test_sec017_is_catalogued_and_run_by_run_security_checks() -> None:
+    assert CHECK_DESCRIPTIONS["SEC-017"][:2] == ("security", "MEDIUM")
+
+    snapshot = ClusterSnapshot(
+        pods=[_pod("no-drop", spec={"containers": [{"name": "app"}]})],
+        nodes=[],
+        namespaces=[],
+        cluster_role_bindings=[],
+    )
+    results = run_security_checks(snapshot)
+
+    assert [(r.resource, r.status) for r in results if r.check_id == "SEC-017"] == [
+        ("prod/no-drop/app", "FAIL")
+    ]
 
 
 # --- SEC-005: resources.limits ---
