@@ -22,6 +22,23 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _SYSTEM_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease"})
 _ENFORCE_LABEL = "pod-security.kubernetes.io/enforce"
 _VALID_SAFE_PSA_LEVELS = frozenset({"baseline", "restricted"})
+_PSS_BASELINE_CAPABILITIES = frozenset(
+    {
+        "AUDIT_WRITE",
+        "CHOWN",
+        "DAC_OVERRIDE",
+        "FOWNER",
+        "FSETID",
+        "KILL",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "SETFCAP",
+        "SETGID",
+        "SETPCAP",
+        "SETUID",
+        "SYS_CHROOT",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -56,6 +73,11 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "security",
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
+    ),
+    "SEC-013": (
+        "security",
+        "HIGH",
+        "Container adds Linux capabilities outside the Pod Security Standards baseline set",
     ),
     "FIN-001": (
         "finops",
@@ -556,6 +578,50 @@ def check_cluster_admin_bindings(
     return results
 
 
+def check_added_capabilities(pods: list[dict[str, Any]]) -> list[Result]:
+    """SEC-013: Flag containers adding Linux capabilities outside the PSS baseline set."""
+    results: list[Result] = []
+    for pod in pods:
+        for resource_id, container, _ in _iter_pod_containers(pod):
+            sec_ctx = _as_dict(container.get("securityContext"))
+            capabilities = _as_dict(sec_ctx.get("capabilities"))
+            non_baseline = [
+                cap
+                for cap in _as_list(capabilities.get("add"))
+                if cap not in _PSS_BASELINE_CAPABILITIES
+            ]
+            if non_baseline:
+                non_baseline_str = ", ".join(sanitize_name(cap) for cap in non_baseline)
+                results.append(
+                    Result(
+                        check_id="SEC-013",
+                        severity="HIGH",
+                        resource=resource_id,
+                        status="FAIL",
+                        detail=(
+                            "Container adds Linux capabilities outside the Pod Security "
+                            f"Standards baseline set: {non_baseline_str}."
+                        ),
+                        category="security",
+                    )
+                )
+            else:
+                results.append(
+                    Result(
+                        check_id="SEC-013",
+                        severity="HIGH",
+                        resource=resource_id,
+                        status="PASS",
+                        detail=(
+                            "Container adds no Linux capabilities outside the Pod Security "
+                            "Standards baseline set."
+                        ),
+                        category="security",
+                    )
+                )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +633,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_added_capabilities(snapshot.pods))
     return results
