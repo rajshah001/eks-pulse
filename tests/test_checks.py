@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 from eks_pulse.checks import (
+    CHECK_DESCRIPTIONS,
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
     check_default_service_account,
     check_host_namespaces,
+    check_host_ports,
     check_namespace_pod_security,
     check_privileged_containers,
     check_resource_limits,
     check_run_as_non_root,
     format_resource_id,
+    run_security_checks,
     sanitize_name,
     sanitize_text,
 )
+from eks_pulse.collect import ClusterSnapshot
 
 
 def _pod(
@@ -301,3 +305,162 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-014: Host ports ---
+
+
+def test_sec014_host_ports_fail_in_regular_init_and_ephemeral_containers() -> None:
+    port_8080 = {"containerPort": 8080, "hostPort": 8080}
+    pods = [
+        _pod(
+            "bound",
+            spec={
+                "containers": [{"name": "web", "ports": [port_8080]}],
+                "initContainers": [{"name": "setup", "ports": [port_8080]}],
+                "ephemeralContainers": [{"name": "debug", "ports": [port_8080]}],
+            },
+        )
+    ]
+    results = check_host_ports(pods)
+    assert [(r.resource, r.status) for r in results] == [
+        ("prod/bound/web", "FAIL"),
+        ("prod/bound/init:setup", "FAIL"),
+        ("prod/bound/ephemeral:debug", "FAIL"),
+    ]
+    assert all(r.check_id == "SEC-014" for r in results)
+    assert all(r.severity == "HIGH" for r in results)
+    assert all(r.category == "security" for r in results)
+    assert CHECK_DESCRIPTIONS["SEC-014"] == ("security", "HIGH", "Container binds a host port")
+    assert "8080" in results[0].detail
+
+
+def test_sec014_host_ports_pass_when_unset_zero_or_null() -> None:
+    pods = [
+        _pod("no-ports", spec={"containers": [{"name": "app"}]}),
+        _pod(
+            "unbound",
+            spec={
+                "containers": [
+                    {"name": "unset", "ports": [{"containerPort": 8080}]},
+                    {"name": "zero", "ports": [{"containerPort": 8080, "hostPort": 0}]},
+                    {"name": "null", "ports": [{"containerPort": 8080, "hostPort": None}]},
+                ]
+            },
+        ),
+    ]
+    results = check_host_ports(pods)
+    assert [(r.resource, r.status) for r in results] == [
+        ("prod/no-ports/app", "PASS"),
+        ("prod/unbound/unset", "PASS"),
+        ("prod/unbound/zero", "PASS"),
+        ("prod/unbound/null", "PASS"),
+    ]
+
+
+def test_sec014_host_ports_hostnetwork_defaulting_is_exempt_but_differing_port_fails() -> None:
+    pods = [
+        _pod(
+            "hostnet",
+            spec={
+                "hostNetwork": True,
+                "containers": [
+                    # API-server defaulting: hostPort == containerPort, already reported by SEC-002.
+                    {"name": "defaulted", "ports": [{"containerPort": 80, "hostPort": 80}]},
+                    {"name": "differing", "ports": [{"containerPort": 80, "hostPort": 8080}]},
+                ],
+            },
+        ),
+        _pod(
+            "bridge",
+            spec={
+                "containers": [
+                    {"name": "explicit", "ports": [{"containerPort": 80, "hostPort": 80}]}
+                ]
+            },
+        ),
+    ]
+    results = check_host_ports(pods)
+    by_res = {r.resource: r for r in results}
+    assert by_res["prod/hostnet/defaulted"].status == "PASS"
+    assert by_res["prod/hostnet/differing"].status == "FAIL"
+    assert "8080" in by_res["prod/hostnet/differing"].detail
+    # Without hostNetwork there is no defaulting, so an equal hostPort is an explicit bind.
+    assert by_res["prod/bridge/explicit"].status == "FAIL"
+
+
+def test_sec014_host_ports_reports_every_bound_port_in_one_result() -> None:
+    pods = [
+        _pod(
+            "multi",
+            spec={
+                "containers": [
+                    {
+                        "name": "web",
+                        "ports": [
+                            {"containerPort": 80, "hostPort": 8080},
+                            {"containerPort": 443, "hostPort": 8443},
+                            {"containerPort": 53, "hostPort": 53},
+                        ],
+                    }
+                ]
+            },
+        )
+    ]
+    results = check_host_ports(pods)
+    assert len(results) == 1
+    assert results[0].resource == "prod/multi/web"
+    assert results[0].status == "FAIL"
+    assert "8080, 8443, 53" in results[0].detail
+
+
+def test_sec014_host_ports_treats_malformed_types_as_not_set() -> None:
+    pods = [
+        _pod(
+            "malformed",
+            spec={
+                "containers": [{"name": "not-a-list", "ports": "8080"}],
+                "initContainers": [{"name": "bad-entries", "ports": ["junk", None, 8080]}],
+                "ephemeralContainers": [
+                    {
+                        "name": "bad-host-port-types",
+                        "ports": [
+                            {"containerPort": 8080, "hostPort": "8080"},
+                            {"containerPort": 8080, "hostPort": True},
+                            {"containerPort": 8080, "hostPort": 8080.0},
+                        ],
+                    }
+                ],
+            },
+        ),
+        _pod(
+            "hostnet",
+            spec={
+                "hostNetwork": True,
+                "containers": [
+                    {
+                        "name": "bool-container-port",
+                        "ports": [{"containerPort": True, "hostPort": 1}],
+                    }
+                ],
+            },
+        ),
+    ]
+    results = check_host_ports(pods)
+    by_res = {r.resource: r for r in results}
+    assert by_res["prod/malformed/not-a-list"].status == "PASS"
+    assert by_res["prod/malformed/init:bad-entries"].status == "PASS"
+    assert by_res["prod/malformed/ephemeral:bad-host-port-types"].status == "PASS"
+    assert by_res["prod/hostnet/bool-container-port"].status == "FAIL"
+
+
+def test_sec014_host_ports_is_wired_into_run_security_checks() -> None:
+    pod = _pod(
+        "bound",
+        spec={
+            "containers": [{"name": "web", "ports": [{"containerPort": 8080, "hostPort": 8080}]}]
+        },
+    )
+    snapshot = ClusterSnapshot(pods=[pod], nodes=[], namespaces=[], cluster_role_bindings=[])
+    results = [r for r in run_security_checks(snapshot) if r.check_id == "SEC-014"]
+    assert [(r.resource, r.status) for r in results] == [("prod/bound/web", "FAIL")]
