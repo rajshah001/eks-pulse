@@ -1,4 +1,4 @@
-"""Self-contained HTML scorecard, JSON, and Rich table renderers."""
+"""Self-contained HTML scorecard, JSON, SARIF, and Rich table renderers."""
 
 from __future__ import annotations
 
@@ -32,6 +32,9 @@ _CATEGORY_LABELS: dict[str, str] = {
     "security": "Security",
     "finops": "FinOps",
 }
+
+_SARIF_SCHEMA_URI = "https://json.schemastore.org/sarif-2.1.0.json"
+_TOOL_URI = "https://github.com/rajshah001/eks-pulse"
 
 _INLINE_CSS = """
 :root {
@@ -439,6 +442,56 @@ def render_json(
             "node_inventory": [asdict(node) for node in finops_report.node_inventory],
         }
     return json.dumps(payload, indent=2) + "\n"
+
+
+def _check_title(check_id: str) -> str:
+    return CHECK_DESCRIPTIONS.get(check_id, ("", "", check_id))[2]
+
+
+def _sarif_level(result: Result) -> str:
+    if result.status == "WARN":
+        return "note"
+    return "error" if result.severity in {"CRITICAL", "HIGH"} else "warning"
+
+
+def render_sarif(results: list[Result], tool_version: str) -> str:
+    """Serialize FAIL and WARN findings as a SARIF 2.1.0 log for code scanning.
+
+    FAIL on CRITICAL/HIGH maps to ``error``, FAIL on MEDIUM/LOW to ``warning``, and
+    WARN to ``note``. PASS results are omitted.
+    """
+    rules = [
+        {"id": check_id, "shortDescription": {"text": _check_title(check_id)}}
+        for check_id in sorted({res.check_id for res in results})
+    ]
+    findings = [
+        {
+            "ruleId": res.check_id,
+            "level": _sarif_level(res),
+            "message": {"text": f"{_check_title(res.check_id)}: {res.detail}"},
+            "locations": [{"logicalLocations": [{"fullyQualifiedName": res.resource}]}],
+            "properties": {"status": res.status, "severity": res.severity},
+        }
+        for res in _sort_findings(results)
+    ]
+    log = {
+        "$schema": _SARIF_SCHEMA_URI,
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "eks-pulse",
+                        "version": tool_version,
+                        "informationUri": _TOOL_URI,
+                        "rules": rules,
+                    }
+                },
+                "results": findings,
+            }
+        ],
+    }
+    return json.dumps(log, indent=2) + "\n"
 
 
 def render_table(

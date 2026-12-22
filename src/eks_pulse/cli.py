@@ -12,7 +12,7 @@ from eks_pulse import __version__
 from eks_pulse.checks import run_security_checks
 from eks_pulse.collect import collect_dir, collect_live
 from eks_pulse.finops import run_finops_checks
-from eks_pulse.render import render_html, render_json, render_table
+from eks_pulse.render import render_html, render_json, render_sarif, render_table
 from eks_pulse.score import compute_score
 
 app = typer.Typer(
@@ -27,6 +27,7 @@ class OutputFormat(StrEnum):
 
     html = "html"
     json = "json"
+    sarif = "sarif"
     table = "table"
 
 
@@ -73,7 +74,7 @@ def scan(
         OutputFormat,
         typer.Option(
             "--format",
-            help="Output format: html, json, or table.",
+            help="Output format: html, json, sarif, or table.",
         ),
     ] = OutputFormat.html,
     live: Annotated[
@@ -145,6 +146,8 @@ def scan(
             finops_report=finops_report,
             min_score=min_score,
         )
+    elif output_format is OutputFormat.sarif:
+        rendered = render_sarif(all_results, __version__)
     else:
         rendered = render_table(
             all_results,
