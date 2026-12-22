@@ -57,6 +57,11 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
     ),
+    "SEC-011": (
+        "security",
+        "MEDIUM",
+        "Karpenter EC2NodeClass allows IMDSv1 or exposes instance metadata beyond one hop",
+    ),
     "FIN-001": (
         "finops",
         "MEDIUM",
@@ -556,6 +561,73 @@ def check_cluster_admin_bindings(
     return results
 
 
+def check_karpenter_ec2nodeclasses(ec2nodeclasses: list[dict[str, Any]] | None) -> list[Result]:
+    """SEC-011: Flag Karpenter EC2NodeClasses that allow IMDSv1 or widen metadata exposure.
+
+    ``ec2nodeclasses`` is ``None`` when ``karpenter_ec2nodeclasses.json`` was not supplied; an
+    absent or empty list emits no results. The EC2NodeClass CRD defaults ``httpTokens`` to
+    ``required``, so a class that omits it passes on that default, not on a setting of its own.
+    """
+    results: list[Result] = []
+    for nodeclass in ec2nodeclasses or []:
+        meta = _as_dict(nodeclass.get("metadata"))
+        name = sanitize_name(meta.get("name"), fallback="unknown-ec2nodeclass")
+        options = _as_dict(_as_dict(nodeclass.get("spec")).get("metadataOptions"))
+        http_tokens = options.get("httpTokens")
+        hop_limit = options.get("httpPutResponseHopLimit")
+        tokens = http_tokens.lower() if isinstance(http_tokens, str) else None
+        hop_is_number = isinstance(hop_limit, (int, float)) and not isinstance(hop_limit, bool)
+
+        unrecognized: list[str] = []
+        if http_tokens is not None and tokens not in {"optional", "required"}:
+            unrecognized.append(f"httpTokens={sanitize_name(http_tokens, fallback='unknown')}")
+        if hop_limit is not None and not hop_is_number:
+            unrecognized.append(
+                f"httpPutResponseHopLimit={sanitize_name(hop_limit, fallback='unknown')}"
+            )
+
+        if tokens == "optional":
+            status: Status = "FAIL"
+            detail = "EC2NodeClass sets metadataOptions.httpTokens=optional, allowing IMDSv1."
+        elif hop_is_number and hop_limit > 1:
+            status = "WARN"
+            detail = (
+                f"EC2NodeClass sets metadataOptions.httpPutResponseHopLimit={hop_limit}, "
+                "exposing instance metadata beyond one hop."
+            )
+        elif unrecognized:
+            status = "WARN"
+            detail = (
+                "EC2NodeClass sets metadataOptions values eks-pulse does not recognize: "
+                f"{', '.join(unrecognized)}."
+            )
+        else:
+            status = "PASS"
+            if tokens == "required":
+                tokens_clause = "requires IMDSv2 (metadataOptions.httpTokens=required)"
+            else:
+                tokens_clause = (
+                    "relies on the CRD default for metadataOptions.httpTokens (required, so IMDSv2)"
+                )
+            if hop_is_number:
+                hop_clause = f"sets httpPutResponseHopLimit={hop_limit}"
+            else:
+                hop_clause = "relies on the CRD default for httpPutResponseHopLimit (1 on v1)"
+            detail = f"EC2NodeClass {tokens_clause} and {hop_clause}."
+
+        results.append(
+            Result(
+                check_id="SEC-011",
+                severity="MEDIUM",
+                resource=format_resource_id("ec2nodeclass", name),
+                status=status,
+                detail=detail,
+                category="security",
+            )
+        )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +639,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_karpenter_ec2nodeclasses(snapshot.karpenter_ec2nodeclasses))
     return results

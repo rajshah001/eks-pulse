@@ -12,7 +12,7 @@ from typer.testing import CliRunner
 
 from eks_pulse.checks import run_security_checks
 from eks_pulse.cli import app
-from eks_pulse.collect import LIVE_COMMANDS, collect_dir, collect_live
+from eks_pulse.collect import KARPENTER_LIVE_COMMAND, LIVE_COMMANDS, collect_dir, collect_live
 from eks_pulse.finops import run_finops_checks
 from eks_pulse.score import compute_score
 
@@ -59,10 +59,11 @@ def test_collect_live_runs_readonly_kubectl_commands_without_shell(tmp_path: Pat
         snapshot = collect_live(tmp_path, context="staging-eks")
 
     assert snapshot.pods == []
-    assert mock_run.call_count == len(LIVE_COMMANDS)
+    # Four required reads plus the best-effort Karpenter EC2NodeClass read.
+    assert mock_run.call_count == len(LIVE_COMMANDS) + 1
 
     for call_args, (filename, expected_base) in zip(
-        mock_run.call_args_list, LIVE_COMMANDS, strict=True
+        mock_run.call_args_list, (*LIVE_COMMANDS, KARPENTER_LIVE_COMMAND), strict=True
     ):
         argv = call_args.args[0]
         kwargs = call_args.kwargs

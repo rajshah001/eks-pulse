@@ -26,19 +26,27 @@ LIVE_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 EC2_FILENAME = "ec2_instances.json"
+KARPENTER_EC2NODECLASSES_FILENAME = "karpenter_ec2nodeclasses.json"
+
+# Kept out of LIVE_COMMANDS because collect_dir() treats every file there as required.
+KARPENTER_LIVE_COMMAND: tuple[str, tuple[str, ...]] = (
+    KARPENTER_EC2NODECLASSES_FILENAME,
+    ("kubectl", "get", "ec2nodeclasses.karpenter.k8s.aws", "-o", "json"),
+)
 
 _VALID_CONTEXT_RE = re.compile(r"^[A-Za-z0-9._:/@-]+$")
 
 
 @dataclass(frozen=True)
 class ClusterSnapshot:
-    """Parsed Kubernetes manifests and optional EC2 instance inventory."""
+    """Parsed Kubernetes manifests and optional EC2 and Karpenter EC2NodeClass inventories."""
 
     pods: list[dict[str, Any]]
     nodes: list[dict[str, Any]]
     namespaces: list[dict[str, Any]]
     cluster_role_bindings: list[dict[str, Any]]
     ec2_instances: list[dict[str, Any]] | None = None
+    karpenter_ec2nodeclasses: list[dict[str, Any]] | None = None
 
 
 def _parse_k8s_list(data: Any, source: Path) -> list[dict[str, Any]]:
@@ -111,7 +119,7 @@ def _load_json_file(file_path: Path) -> Any:
 
 
 def collect_dir(path: str | Path) -> ClusterSnapshot:
-    """Load saved Kubernetes manifests (and optional EC2 JSON) from a directory."""
+    """Load saved Kubernetes manifests (and optional EC2/Karpenter JSON) from a directory."""
     directory = Path(path)
     if not directory.exists():
         raise FileNotFoundError(f"Input directory does not exist: {directory}")
@@ -132,12 +140,18 @@ def collect_dir(path: str | Path) -> ClusterSnapshot:
         ec2_data = _load_json_file(ec2_path)
         ec2_instances = _parse_ec2_instances(ec2_data, ec2_path)
 
+    nodeclass_path = directory / KARPENTER_EC2NODECLASSES_FILENAME
+    karpenter_ec2nodeclasses: list[dict[str, Any]] | None = None
+    if nodeclass_path.is_file():
+        karpenter_ec2nodeclasses = _parse_k8s_list(_load_json_file(nodeclass_path), nodeclass_path)
+
     return ClusterSnapshot(
         pods=manifests["pods.json"],
         nodes=manifests["nodes.json"],
         namespaces=manifests["namespaces.json"],
         cluster_role_bindings=manifests["clusterrolebindings.json"],
         ec2_instances=ec2_instances,
+        karpenter_ec2nodeclasses=karpenter_ec2nodeclasses,
     )
 
 
@@ -197,5 +211,26 @@ def collect_live(
             raise ValueError(f"Command {' '.join(argv)} did not return valid JSON: {exc}") from exc
 
         (destination / filename).write_text(completed.stdout, encoding="utf-8")
+
+    karpenter_filename, karpenter_base_argv = KARPENTER_LIVE_COMMAND
+    argv = list(karpenter_base_argv)
+    if context is not None:
+        argv.extend(["--context", context])
+    try:
+        completed = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            check=True,
+            shell=False,
+            timeout=timeout,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        # Best effort: when the read fails (for example, the karpenter.k8s.aws CRD is not
+        # installed), skip the optional snapshot instead of failing the whole scan. Remove
+        # any copy an earlier live run left behind so a stale class is never scored.
+        (destination / karpenter_filename).unlink(missing_ok=True)
+    else:
+        (destination / karpenter_filename).write_text(completed.stdout, encoding="utf-8")
 
     return collect_dir(destination)
