@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from eks_pulse.checks import (
+    CHECK_DESCRIPTIONS,
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
     check_default_service_account,
@@ -11,10 +12,13 @@ from eks_pulse.checks import (
     check_privileged_containers,
     check_resource_limits,
     check_run_as_non_root,
+    check_seccomp_profile,
     format_resource_id,
+    run_security_checks,
     sanitize_name,
     sanitize_text,
 )
+from eks_pulse.collect import ClusterSnapshot
 
 
 def _pod(
@@ -301,3 +305,137 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-015: seccomp profile ---
+
+
+def test_sec015_seccomp_profile_fail_warn_pass_and_pod_level_inheritance() -> None:
+    pods = [
+        _pod(
+            "unconfined",
+            spec={
+                "securityContext": {"seccompProfile": {"type": "RuntimeDefault"}},
+                "containers": [
+                    {
+                        "name": "app",
+                        "securityContext": {"seccompProfile": {"type": "Unconfined"}},
+                    }
+                ],
+            },
+        ),
+        _pod(
+            "inherits-default",
+            spec={
+                "securityContext": {"seccompProfile": {"type": "RuntimeDefault"}},
+                "containers": [{"name": "app"}],
+            },
+        ),
+        _pod(
+            "inherits-unconfined",
+            spec={
+                "securityContext": {"seccompProfile": {"type": "Unconfined"}},
+                "containers": [{"name": "app"}],
+            },
+        ),
+        _pod(
+            "overrides-unconfined",
+            spec={
+                "securityContext": {"seccompProfile": {"type": "Unconfined"}},
+                "containers": [
+                    {"name": "app", "securityContext": {"seccompProfile": {"type": "Localhost"}}}
+                ],
+            },
+        ),
+        _pod("unset", spec={"containers": [{"name": "app"}]}),
+    ]
+    results = check_seccomp_profile(pods)
+    by_res = {r.resource: r for r in results}
+    assert by_res["prod/unconfined/app"].status == "FAIL"
+    assert by_res["prod/inherits-default/app"].status == "PASS"
+    assert by_res["prod/inherits-unconfined/app"].status == "FAIL"
+    assert by_res["prod/overrides-unconfined/app"].status == "PASS"
+    assert by_res["prod/unset/app"].status == "WARN"
+    assert {r.check_id for r in results} == {"SEC-015"}
+    assert {r.severity for r in results} == {"MEDIUM"}
+    assert {r.category for r in results} == {"security"}
+
+
+def test_sec015_seccomp_profile_covers_init_and_ephemeral_containers() -> None:
+    pods = [
+        _pod(
+            "sidecar-pod",
+            spec={
+                "securityContext": {"seccompProfile": {"type": "RuntimeDefault"}},
+                "containers": [{"name": "app"}],
+                "initContainers": [
+                    {"name": "migrate"},
+                    {
+                        "name": "host-tool",
+                        "securityContext": {"seccompProfile": {"type": "Unconfined"}},
+                    },
+                ],
+                "ephemeralContainers": [{"name": "debugger"}],
+            },
+        ),
+    ]
+    results = check_seccomp_profile(pods)
+    by_res = {r.resource: r for r in results}
+    assert by_res["prod/sidecar-pod/app"].status == "PASS"
+    assert by_res["prod/sidecar-pod/init:migrate"].status == "PASS"
+    assert by_res["prod/sidecar-pod/init:host-tool"].status == "FAIL"
+    assert by_res["prod/sidecar-pod/ephemeral:debugger"].status == "PASS"
+    assert len(results) == 4
+
+
+def test_sec015_seccomp_profile_sanitizes_type_and_treats_blank_types_as_unset() -> None:
+    pods = [
+        _pod(
+            "hostile-type",
+            spec={
+                "containers": [
+                    {
+                        "name": "app",
+                        "securityContext": {
+                            "seccompProfile": {"type": "\x1b[31mRuntimeDefault\r\n<script>\x00"}
+                        },
+                    }
+                ],
+            },
+        ),
+        _pod(
+            "blank-types",
+            spec={
+                "securityContext": {"seccompProfile": {"type": "RuntimeDefault"}},
+                "containers": [
+                    {"name": "spaces", "securityContext": {"seccompProfile": {"type": "  "}}},
+                    {"name": "number", "securityContext": {"seccompProfile": {"type": 1}}},
+                    {"name": "null-profile", "securityContext": {"seccompProfile": None}},
+                ],
+            },
+        ),
+    ]
+    results = check_seccomp_profile(pods)
+    by_res = {r.resource: r for r in results}
+    hostile = by_res["prod/hostile-type/app"]
+    assert hostile.status == "PASS"
+    assert hostile.detail == "Container uses seccomp profile type 'RuntimeDefault_script'."
+    assert by_res["prod/blank-types/spaces"].status == "WARN"
+    assert by_res["prod/blank-types/number"].status == "WARN"
+    assert by_res["prod/blank-types/null-profile"].status == "PASS"
+
+
+def test_sec015_is_registered_and_emitted_by_run_security_checks() -> None:
+    assert CHECK_DESCRIPTIONS["SEC-015"] == (
+        "security",
+        "MEDIUM",
+        "Container seccomp profile is Unconfined or unset",
+    )
+    snapshot = ClusterSnapshot(
+        pods=[_pod("app", spec={"containers": [{"name": "app"}]})],
+        nodes=[],
+        namespaces=[],
+        cluster_role_bindings=[],
+    )
+    results = [r for r in run_security_checks(snapshot) if r.check_id == "SEC-015"]
+    assert [(r.resource, r.status) for r in results] == [("prod/app/app", "WARN")]
