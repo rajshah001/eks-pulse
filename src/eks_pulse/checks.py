@@ -57,6 +57,11 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
     ),
+    "SEC-011": (
+        "security",
+        "MEDIUM",
+        "Karpenter NodePool allows IMDSv1 or exposes instance metadata beyond one hop",
+    ),
     "FIN-001": (
         "finops",
         "MEDIUM",
@@ -556,6 +561,56 @@ def check_cluster_admin_bindings(
     return results
 
 
+def check_karpenter_nodepools(nodepools: list[dict[str, Any]] | None) -> list[Result]:
+    """SEC-011: Flag Karpenter NodePools that allow IMDSv1 or widen metadata exposure.
+
+    ``nodepools`` is ``None`` when ``karpenter_nodepools.json`` was not supplied; an
+    absent or empty list emits no results. Karpenter defaults to ``httpTokens: required``
+    and a hop limit of 1, so a NodePool that omits ``metadataOptions`` passes.
+    """
+    results: list[Result] = []
+    for nodepool in nodepools or []:
+        meta = _as_dict(nodepool.get("metadata"))
+        nodepool_name = sanitize_name(meta.get("name"), fallback="unknown-nodepool")
+        template = _as_dict(_as_dict(nodepool.get("spec")).get("template"))
+        template_spec = _as_dict(template.get("spec"))
+        metadata_options = _as_dict(template_spec.get("metadataOptions"))
+        ssh = _as_dict(template_spec.get("ssh"))
+
+        http_tokens = metadata_options.get("httpTokens")
+        hop_limit = metadata_options.get("httpPutResponseHopLimit")
+        exposed: list[str] = []
+        if isinstance(hop_limit, (int, float)) and hop_limit > 1:
+            exposed.append(f"metadataOptions.httpPutResponseHopLimit={hop_limit} (beyond one hop)")
+        if ssh.get("localPort") is not None:
+            exposed.append("ssh.localPort")
+
+        if isinstance(http_tokens, str) and http_tokens.strip().lower() == "optional":
+            status: Status = "FAIL"
+            detail = "NodePool sets metadataOptions.httpTokens=optional, allowing IMDSv1."
+        elif exposed:
+            status = "WARN"
+            detail = f"NodePool sets {' and '.join(exposed)}."
+        else:
+            status = "PASS"
+            detail = (
+                "NodePool requires IMDSv2 tokens with a one-hop metadata limit "
+                "(explicit or Karpenter default)."
+            )
+
+        results.append(
+            Result(
+                check_id="SEC-011",
+                severity="MEDIUM",
+                resource=format_resource_id("nodepool", nodepool_name),
+                status=status,
+                detail=detail,
+                category="security",
+            )
+        )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +622,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_karpenter_nodepools(snapshot.karpenter_nodepools))
     return results
