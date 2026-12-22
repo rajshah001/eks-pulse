@@ -29,8 +29,8 @@ echo exit=$?
 Actual output from running `.venv/bin/eks-pulse scan --input-dir tests/fixtures/small-cluster --output /tmp/eks-pulse-report.html`:
 
 ```text
-Overall score: 48.3% (10 PASS, 0 WARN, 11 FAIL)
-Security: 50.0% | FinOps: 41.7%
+Overall score: 45.2% (10 PASS, 0 WARN, 13 FAIL)
+Security: 46.0% | FinOps: 41.7%
 Wrote html scorecard to /tmp/eks-pulse-report.html
 exit=2
 ```
@@ -38,12 +38,12 @@ exit=2
 Actual output from running `.venv/bin/eks-pulse scan --input-dir tests/fixtures/small-cluster --format table`:
 
 ```text
-eks-pulse Overall Score: 48.3% (10 PASS, 0 WARN, 11 FAIL) | Gate (80%): FAIL
+eks-pulse Overall Score: 45.2% (10 PASS, 0 WARN, 13 FAIL) | Gate (80%): FAIL
                 Category Summary
 ┏━━━━━━━━━━┳━━━━━━━┳━━━━━━┳━━━━━━┳━━━━━━┳━━━━━━━┓
 ┃ Category ┃ Score ┃ Pass ┃ Warn ┃ Fail ┃ Total ┃
 ┡━━━━━━━━━━╇━━━━━━━╇━━━━━━╇━━━━━━╇━━━━━━╇━━━━━━━┩
-│ Security │ 50.0% │    8 │    0 │    8 │    16 │
+│ Security │ 46.0% │    8 │    0 │   10 │    18 │
 │ FinOps   │ 41.7% │    2 │    0 │    3 │     5 │
 └──────────┴───────┴──────┴──────┴──────┴───────┘
                                                 Node Inventory
@@ -56,7 +56,7 @@ eks-pulse Overall Score: 48.3% (10 PASS, 0 WARN, 11 FAIL) | Gate (80%): FAIL
 │                       │           │           │                     │       │       │ use larger instance  │
 └───────────────────────┴───────────┴───────────┴─────────────────────┴───────┴───────┴──────────────────────┘
 EC2 Spot Share: 50.0% (1/2 active instances)
-                                                Findings (11)
+                                                Findings (13)
 ┏━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
 ┃ Status ┃ Severity ┃ Check   ┃ Resource                              ┃ Detail                               ┃
 ┡━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┩
@@ -88,6 +88,10 @@ EC2 Spot Share: 50.0% (1/2 active instances)
 │ FAIL   │ MEDIUM   │ SEC-007 │ namespace/legacy                      │ Namespace is missing the             │
 │        │          │         │                                       │ pod-security.kubernetes.io/enforce   │
 │        │          │         │                                       │ label.                               │
+│ FAIL   │ MEDIUM   │ SEC-016 │ legacy/debug-agent-fail/agent         │ Container does not set               │
+│        │          │         │                                       │ readOnlyRootFilesystem=true.         │
+│ FAIL   │ MEDIUM   │ SEC-016 │ payments/api-server-clean/api         │ Container does not set               │
+│        │          │         │                                       │ readOnlyRootFilesystem=true.         │
 └────────┴──────────┴─────────┴───────────────────────────────────────┴──────────────────────────────────────┘
 exit=2
 ```
@@ -137,6 +141,7 @@ Each check result is weighted by severity (`CRITICAL=4`, `HIGH=3`, `MEDIUM=2`, `
 | `SEC-006` | Security | `MEDIUM` | Pod uses the `default` ServiceAccount without `automountServiceAccountToken: false` |
 | `SEC-007` | Security | `MEDIUM` | Namespace is missing the `pod-security.kubernetes.io/enforce` label (`WARN` if set to `privileged`) |
 | `SEC-008` | Security | `CRITICAL` | `ClusterRoleBinding` grants `cluster-admin` or `system:masters` to a non-system subject |
+| `SEC-016` | Security | `MEDIUM` | Container does not explicitly set `readOnlyRootFilesystem: true` (container-level field only; covers regular, init, and ephemeral containers) |
 | `FIN-001` | FinOps | `MEDIUM` | No node carries a `karpenter.sh/nodepool` label when `--expect-karpenter` is enabled |
 | `FIN-002` | FinOps | `MEDIUM` | Active EC2 Spot instance share is below the `60%` threshold (when `ec2_instances.json` is provided) |
 | `FIN-003` | FinOps | `HIGH` | Node requested CPU or memory exceeds `90%` of `status.allocatable` |
