@@ -1,4 +1,4 @@
-"""Read-only Kubernetes manifest and EC2 inventory collectors.
+"""Read-only Kubernetes manifest, EC2 inventory, and EKS Pod Identity collectors.
 
 This module is the sole code path in eks-pulse that may contact a live cluster.
 ``collect_live`` runs only read-only ``kubectl get ... -o json`` commands via
@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -26,19 +27,21 @@ LIVE_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 EC2_FILENAME = "ec2_instances.json"
+POD_IDENTITY_FILENAME = "pod_identity_associations.json"
 
 _VALID_CONTEXT_RE = re.compile(r"^[A-Za-z0-9._:/@-]+$")
 
 
 @dataclass(frozen=True)
 class ClusterSnapshot:
-    """Parsed Kubernetes manifests and optional EC2 instance inventory."""
+    """Parsed Kubernetes manifests plus optional EC2 and EKS Pod Identity inventories."""
 
     pods: list[dict[str, Any]]
     nodes: list[dict[str, Any]]
     namespaces: list[dict[str, Any]]
     cluster_role_bindings: list[dict[str, Any]]
     ec2_instances: list[dict[str, Any]] | None = None
+    pod_identity_associations: list[dict[str, Any]] | None = None
 
 
 def _parse_k8s_list(data: Any, source: Path) -> list[dict[str, Any]]:
@@ -97,6 +100,44 @@ def _parse_ec2_instances(data: Any, source: Path) -> list[dict[str, Any]]:
     return instances
 
 
+def _is_list_of(value: Any, item_type: type) -> bool:
+    """Return True when ``value`` is a list whose items are all ``item_type`` instances."""
+    return isinstance(value, list) and all(isinstance(item, item_type) for item in value)
+
+
+# Optional IAM detail fields and the JSON shape each must have when present.
+_POD_IDENTITY_IAM_FIELD_RULES: tuple[tuple[str, str, Callable[[Any], bool]], ...] = (
+    ("assumeRolePolicyDocument", "a JSON object", lambda value: isinstance(value, dict)),
+    ("attachedPolicyArns", "a JSON array of strings", lambda value: _is_list_of(value, str)),
+    ("inlinePolicyStatements", "a JSON array of objects", lambda value: _is_list_of(value, dict)),
+)
+
+
+def _parse_pod_identity_associations(data: Any, source: Path) -> list[dict[str, Any]]:
+    """Extract EKS Pod Identity association dicts from a saved snapshot file."""
+    if isinstance(data, list):
+        associations = data
+    elif isinstance(data, dict) and isinstance(data.get("associations"), list):
+        associations = data["associations"]
+    else:
+        raise ValueError(
+            f"{source}: expected a JSON array or an object with an 'associations' array"
+        )
+
+    for idx, association in enumerate(associations):
+        if not isinstance(association, dict):
+            raise ValueError(
+                f"{source}: pod identity association at index {idx} must be a JSON object"
+            )
+        for field, expected, is_valid in _POD_IDENTITY_IAM_FIELD_RULES:
+            value = association.get(field)
+            if value is not None and not is_valid(value):
+                raise ValueError(
+                    f"{source}: pod identity association {idx} '{field}' must be {expected}"
+                )
+    return associations
+
+
 def _load_json_file(file_path: Path) -> Any:
     """Read and decode a UTF-8 JSON file with contextual error reporting."""
     try:
@@ -111,7 +152,7 @@ def _load_json_file(file_path: Path) -> Any:
 
 
 def collect_dir(path: str | Path) -> ClusterSnapshot:
-    """Load saved Kubernetes manifests (and optional EC2 JSON) from a directory."""
+    """Load saved Kubernetes manifests (and optional EC2 and Pod Identity JSON) from a directory."""
     directory = Path(path)
     if not directory.exists():
         raise FileNotFoundError(f"Input directory does not exist: {directory}")
@@ -132,12 +173,20 @@ def collect_dir(path: str | Path) -> ClusterSnapshot:
         ec2_data = _load_json_file(ec2_path)
         ec2_instances = _parse_ec2_instances(ec2_data, ec2_path)
 
+    pod_identity_path = directory / POD_IDENTITY_FILENAME
+    pod_identity_associations: list[dict[str, Any]] | None = None
+    if pod_identity_path.is_file():
+        pod_identity_associations = _parse_pod_identity_associations(
+            _load_json_file(pod_identity_path), pod_identity_path
+        )
+
     return ClusterSnapshot(
         pods=manifests["pods.json"],
         nodes=manifests["nodes.json"],
         namespaces=manifests["namespaces.json"],
         cluster_role_bindings=manifests["clusterrolebindings.json"],
         ec2_instances=ec2_instances,
+        pod_identity_associations=pod_identity_associations,
     )
 
 

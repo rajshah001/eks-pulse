@@ -22,6 +22,9 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _SYSTEM_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease"})
 _ENFORCE_LABEL = "pod-security.kubernetes.io/enforce"
 _VALID_SAFE_PSA_LEVELS = frozenset({"baseline", "restricted"})
+_ADMIN_ACCESS_POLICY = "AdministratorAccess"
+_SOURCE_ACCOUNT_CONDITION = "aws:sourceaccount"
+_OPTIONAL_IAM_FIELDS = ("assumeRolePolicyDocument", "attachedPolicyArns", "inlinePolicyStatements")
 
 
 @dataclass(frozen=True)
@@ -56,6 +59,11 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "security",
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
+    ),
+    "SEC-010": (
+        "security",
+        "HIGH",
+        "EKS Pod Identity association grants an unscoped trust policy or administrator access",
     ),
     "FIN-001": (
         "finops",
@@ -556,6 +564,119 @@ def check_cluster_admin_bindings(
     return results
 
 
+def _text_values(value: Any) -> list[str]:
+    """Return the string items of a policy element that is a scalar or a list."""
+    values = value if isinstance(value, list) else [value]
+    return [item for item in values if isinstance(item, str)]
+
+
+def _has_wildcard(values: list[str]) -> bool:
+    return any("*" in value for value in values)
+
+
+def _allow_statements(statements: Any) -> list[dict[str, Any]]:
+    """Return the Allow statements of a Statement element or list; a missing Effect is Allow."""
+    raw = [statements] if isinstance(statements, dict) else _as_list(statements)
+    return [
+        statement
+        for statement in raw
+        if isinstance(statement, dict) and str(statement.get("Effect", "Allow")).lower() != "deny"
+    ]
+
+
+def _condition_entries(statement: dict[str, Any]) -> list[tuple[str, str, list[str]]]:
+    """Flatten a statement's Condition block into (operator, key, values) tuples."""
+    return [
+        (operator, key, _text_values(value))
+        for operator, pairs in _as_dict(statement.get("Condition")).items()
+        for key, value in _as_dict(pairs).items()
+    ]
+
+
+def _principal_values(statement: dict[str, Any]) -> list[str]:
+    """Flatten a statement's Principal element into its string values."""
+    principal = statement.get("Principal")
+    if isinstance(principal, dict):
+        return [value for entry in principal.values() for value in _text_values(entry)]
+    return _text_values(principal)
+
+
+def _trust_policy_findings(policy: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Return (fail, warn) findings for the Allow statements of a role trust policy."""
+    fails: list[str] = []
+    warns: list[str] = []
+    for idx, statement in enumerate(_allow_statements(policy.get("Statement")), start=1):
+        where = f"Trust policy Allow statement {idx}"
+        if _has_wildcard(_principal_values(statement)):
+            fails.append(f"{where} has a wildcard Principal.")
+        conditions = _condition_entries(statement)
+        if not conditions:
+            fails.append(f"{where} has no Condition.")
+            continue
+        if not any(key.lower() == _SOURCE_ACCOUNT_CONDITION for _, key, _ in conditions):
+            warns.append(f"{where} has no aws:SourceAccount condition.")
+        if any(
+            key.lower().endswith(":sub")
+            and operator.rsplit(":", 1)[-1].lower() == "stringlike"
+            and _has_wildcard(values)
+            for operator, key, values in conditions
+        ):
+            warns.append(f"{where} scopes ':sub' with a StringLike wildcard.")
+    return fails, warns
+
+
+def check_pod_identity_associations(
+    associations: list[dict[str, Any]] | None,
+) -> list[Result]:
+    """SEC-010: Flag Pod Identity associations with an unscoped trust policy or admin access."""
+    results: list[Result] = []
+    for association in associations or []:
+        namespace = sanitize_name(association.get("namespace"), fallback="unknown-namespace")
+        service_account = sanitize_name(
+            association.get("serviceAccount"), fallback="unknown-service-account"
+        )
+
+        fails, warns = _trust_policy_findings(_as_dict(association.get("assumeRolePolicyDocument")))
+        attached_names = [
+            arn.rsplit("/", 1)[-1] for arn in _text_values(association.get("attachedPolicyArns"))
+        ]
+        if _ADMIN_ACCESS_POLICY in attached_names:
+            fails.append("Attached policy 'AdministratorAccess' grants administrator access.")
+        if any(
+            "*" in _text_values(statement.get("Action"))
+            and "*" in _text_values(statement.get("Resource"))
+            for statement in _allow_statements(association.get("inlinePolicyStatements"))
+        ):
+            fails.append("Inline policy Allow statement grants Action '*' on Resource '*'.")
+
+        if fails:
+            status: Status = "FAIL"
+            detail = " ".join(fails)
+        elif warns:
+            status = "WARN"
+            detail = " ".join(warns)
+        else:
+            status = "PASS"
+            detail = (
+                "No unscoped trust policy or administrator access found."
+                if any(association.get(field) for field in _OPTIONAL_IAM_FIELDS)
+                else "No IAM trust or policy data supplied; trust scope and role "
+                "permissions were not evaluated."
+            )
+
+        results.append(
+            Result(
+                check_id="SEC-010",
+                severity="HIGH",
+                resource=format_resource_id("pod-identity-association", namespace, service_account),
+                status=status,
+                detail=detail,
+                category="security",
+            )
+        )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +688,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_pod_identity_associations(snapshot.pod_identity_associations))
     return results
