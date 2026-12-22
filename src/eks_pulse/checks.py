@@ -588,7 +588,7 @@ def check_added_capabilities(pods: list[dict[str, Any]]) -> list[Result]:
             non_baseline = [
                 cap
                 for cap in _as_list(capabilities.get("add"))
-                if cap not in _PSS_BASELINE_CAPABILITIES
+                if not isinstance(cap, str) or cap not in _PSS_BASELINE_CAPABILITIES
             ]
             if non_baseline:
                 non_baseline_str = ", ".join(sanitize_name(cap) for cap in non_baseline)

@@ -376,6 +376,14 @@ def test_sec013_added_capabilities_handles_malformed_shapes_without_raising() ->
                         "name": "non-str-add",
                         "securityContext": {"capabilities": {"add": [7, None]}},
                     },
+                    {
+                        "name": "list-elem-add",
+                        "securityContext": {"capabilities": {"add": [["SYS_ADMIN"]]}},
+                    },
+                    {
+                        "name": "dict-elem-add",
+                        "securityContext": {"capabilities": {"add": [{"cap": "NET_ADMIN"}]}},
+                    },
                 ]
             },
         ),
@@ -386,6 +394,8 @@ def test_sec013_added_capabilities_handles_malformed_shapes_without_raising() ->
         "prod/malformed/null-caps": "PASS",
         "prod/malformed/null-add": "PASS",
         "prod/malformed/non-str-add": "FAIL",
+        "prod/malformed/list-elem-add": "FAIL",
+        "prod/malformed/dict-elem-add": "FAIL",
     }
 
 
