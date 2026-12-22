@@ -7,14 +7,17 @@ from eks_pulse.checks import (
     check_cluster_admin_bindings,
     check_default_service_account,
     check_host_namespaces,
+    check_hostpath_volumes,
     check_namespace_pod_security,
     check_privileged_containers,
     check_resource_limits,
     check_run_as_non_root,
     format_resource_id,
+    run_security_checks,
     sanitize_name,
     sanitize_text,
 )
+from eks_pulse.collect import ClusterSnapshot
 
 
 def _pod(
@@ -301,3 +304,100 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-012: hostPath volumes ---
+
+
+def test_sec012_hostpath_volumes_fail_when_declared_mounted_or_not() -> None:
+    pods = [
+        _pod(
+            "mounted",
+            spec={
+                "volumes": [{"name": "host-run", "hostPath": {"path": "/var/run"}}],
+                "containers": [
+                    {
+                        "name": "app",
+                        "volumeMounts": [{"name": "host-run", "mountPath": "/host/run"}],
+                    }
+                ],
+            },
+        ),
+        _pod(
+            "unmounted",
+            spec={
+                "volumes": [{"name": "lib-modules", "hostPath": {"path": "/lib/modules"}}],
+                "containers": [{"name": "app"}],
+            },
+        ),
+    ]
+    results = check_hostpath_volumes(pods)
+    by_res = {r.resource: r for r in results}
+    mounted = by_res["prod/mounted"]
+    assert mounted.check_id == "SEC-012"
+    assert mounted.status == "FAIL"
+    assert mounted.severity == "HIGH"
+    assert "host-run" in mounted.detail
+    assert "/var/run" in mounted.detail
+    unmounted = by_res["prod/unmounted"]
+    assert unmounted.status == "FAIL"
+    assert "lib-modules" in unmounted.detail
+    assert "/lib/modules" in unmounted.detail
+
+
+def test_sec012_hostpath_volumes_pass_without_hostpath() -> None:
+    pods = [
+        _pod("no-volumes", spec={"containers": [{"name": "app"}]}),
+        _pod(
+            "other-volumes",
+            spec={
+                "volumes": [
+                    {"name": "cache", "emptyDir": {}},
+                    {"name": "token", "secret": {"secretName": "api-token"}},
+                ],
+                "containers": [{"name": "app"}],
+            },
+        ),
+    ]
+    results = check_hostpath_volumes(pods)
+    assert [(r.resource, r.status) for r in results] == [
+        ("prod/no-volumes", "PASS"),
+        ("prod/other-volumes", "PASS"),
+    ]
+
+
+def test_sec012_one_result_per_pod_and_tolerates_malformed_volumes() -> None:
+    pods = [
+        _pod(
+            "node-agent",
+            spec={
+                "volumes": [
+                    {"name": "runtime-sockets", "hostPath": {"path": "/run"}},
+                    "junk",
+                    {"name": "kubelet-pods", "hostPath": {"path": "/var/lib/kubelet/pods"}},
+                    {"name": "evil\x1b[31m\n", "hostPath": {"path": "/etc\x1b[0m\n"}},
+                    {"name": "cache", "emptyDir": {}},
+                ]
+            },
+        ),
+        _pod("bad-shape", spec={"volumes": "not-a-list"}),
+    ]
+    results = check_hostpath_volumes(pods)
+    assert [r.resource for r in results] == ["prod/node-agent", "prod/bad-shape"]
+    node_agent = results[0]
+    assert node_agent.status == "FAIL"
+    assert "runtime-sockets" in node_agent.detail
+    assert "/run" in node_agent.detail
+    assert "kubelet-pods" in node_agent.detail
+    assert "/var/lib/kubelet/pods" in node_agent.detail
+    assert "\x1b" not in node_agent.detail
+    assert "\n" not in node_agent.detail
+    assert results[1].status == "PASS"
+
+
+def test_sec012_runs_as_part_of_run_security_checks() -> None:
+    pods = [_pod("node-agent", spec={"volumes": [{"name": "run", "hostPath": {"path": "/run"}}]})]
+    sec012 = [
+        r for r in run_security_checks(ClusterSnapshot(pods, [], [], [])) if r.check_id == "SEC-012"
+    ]
+    assert [(r.resource, r.status) for r in sec012] == [("prod/node-agent", "FAIL")]
