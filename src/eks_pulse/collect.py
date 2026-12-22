@@ -227,8 +227,9 @@ def collect_live(
         )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
         # Best effort: when the read fails (for example, the karpenter.k8s.aws CRD is not
-        # installed), skip the optional snapshot instead of failing the whole scan.
-        pass
+        # installed), skip the optional snapshot instead of failing the whole scan. Remove
+        # any copy an earlier live run left behind so a stale class is never scored.
+        (destination / karpenter_filename).unlink(missing_ok=True)
     else:
         (destination / karpenter_filename).write_text(completed.stdout, encoding="utf-8")
 

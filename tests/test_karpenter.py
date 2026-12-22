@@ -347,6 +347,8 @@ def test_collect_live_reads_ec2nodeclasses_when_crd_is_installed(tmp_path: Path)
     nodeclass_list = json.dumps(
         {"apiVersion": "karpenter.k8s.aws/v1", "kind": "EC2NodeClassList", "items": [_nodeclass()]}
     )
+    # Left behind by an earlier live run; a successful read replaces it.
+    _write_ec2nodeclasses(tmp_path, {"items": [_nodeclass("stale", {"httpTokens": "optional"})]})
 
     snapshot, mock_run = _collect_live_with(tmp_path, nodeclass_list)
 
@@ -388,6 +390,18 @@ def test_collect_live_skips_ec2nodeclasses_when_optional_read_fails(
     assert not (tmp_path / KARPENTER_EC2NODECLASSES_FILENAME).exists()
     # The required manifests are still collected and returned.
     assert snapshot.pods == []
+
+
+def test_collect_live_drops_a_stale_snapshot_when_optional_read_fails(tmp_path: Path) -> None:
+    # An earlier `--live --input-dir` run saved a class that has since been deleted.
+    _write_ec2nodeclasses(tmp_path, {"items": [_nodeclass("gone", {"httpTokens": "optional"})]})
+
+    snapshot, _ = _collect_live_with(
+        tmp_path, subprocess.CalledProcessError(1, "kubectl", stderr="no resource type")
+    )
+
+    assert snapshot.karpenter_ec2nodeclasses is None
+    assert not (tmp_path / KARPENTER_EC2NODECLASSES_FILENAME).exists()
 
 
 # --- End to end ---
