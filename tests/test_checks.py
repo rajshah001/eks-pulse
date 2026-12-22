@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from eks_pulse.checks import (
+    CHECK_DESCRIPTIONS,
+    check_added_capabilities,
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
     check_default_service_account,
@@ -12,9 +14,11 @@ from eks_pulse.checks import (
     check_resource_limits,
     check_run_as_non_root,
     format_resource_id,
+    run_security_checks,
     sanitize_name,
     sanitize_text,
 )
+from eks_pulse.collect import ClusterSnapshot
 
 
 def _pod(
@@ -301,3 +305,121 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-013: capabilities added outside the Pod Security Standards baseline ---
+
+
+def test_sec013_added_capabilities_both_outcomes() -> None:
+    def _add(*capabilities: str) -> dict:
+        return {"securityContext": {"capabilities": {"add": list(capabilities)}}}
+
+    baseline = (
+        "AUDIT_WRITE",
+        "CHOWN",
+        "DAC_OVERRIDE",
+        "FOWNER",
+        "FSETID",
+        "KILL",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "SETFCAP",
+        "SETGID",
+        "SETPCAP",
+        "SETUID",
+        "SYS_CHROOT",
+    )
+    pods = [
+        _pod(
+            "baseline-only",
+            spec={"containers": [{"name": "app", **_add(*baseline)}]},
+        ),
+        _pod(
+            "excessive",
+            spec={
+                "containers": [{"name": "app", **_add("CHOWN", "SYS_ADMIN", "NET_ADMIN")}],
+                "initContainers": [{"name": "setup", **_add("NET_ADMIN")}],
+            },
+        ),
+        _pod("empty", spec={"containers": [{"name": "app", **_add()}]}),
+        _pod("omitted", spec={"containers": [{"name": "app"}]}),
+    ]
+    results = check_added_capabilities(pods)
+    by_res = {r.resource: r for r in results}
+    assert by_res["prod/baseline-only/app"].status == "PASS"
+    assert by_res["prod/empty/app"].status == "PASS"
+    assert by_res["prod/omitted/app"].status == "PASS"
+
+    excessive = by_res["prod/excessive/app"]
+    assert excessive.status == "FAIL"
+    assert excessive.severity == "HIGH"
+    assert excessive.category == "security"
+    assert "SYS_ADMIN, NET_ADMIN" in excessive.detail
+    assert "CHOWN" not in excessive.detail
+
+    init = by_res["prod/excessive/init:setup"]
+    assert init.status == "FAIL"
+    assert "NET_ADMIN" in init.detail
+    assert len(results) == 5
+
+
+def test_sec013_added_capabilities_handles_malformed_shapes_without_raising() -> None:
+    pods = [
+        _pod(
+            "malformed",
+            spec={
+                "containers": [
+                    {"name": "null-ctx", "securityContext": None},
+                    {"name": "null-caps", "securityContext": {"capabilities": None}},
+                    {"name": "null-add", "securityContext": {"capabilities": {"add": None}}},
+                    {
+                        "name": "non-str-add",
+                        "securityContext": {"capabilities": {"add": [7, None]}},
+                    },
+                    {
+                        "name": "list-elem-add",
+                        "securityContext": {"capabilities": {"add": [["SYS_ADMIN"]]}},
+                    },
+                    {
+                        "name": "dict-elem-add",
+                        "securityContext": {"capabilities": {"add": [{"cap": "NET_ADMIN"}]}},
+                    },
+                ]
+            },
+        ),
+    ]
+    results = check_added_capabilities(pods)
+    assert {r.resource: r.status for r in results} == {
+        "prod/malformed/null-ctx": "PASS",
+        "prod/malformed/null-caps": "PASS",
+        "prod/malformed/null-add": "PASS",
+        "prod/malformed/non-str-add": "FAIL",
+        "prod/malformed/list-elem-add": "FAIL",
+        "prod/malformed/dict-elem-add": "FAIL",
+    }
+
+
+def test_sec013_is_wired_into_run_security_checks() -> None:
+    snapshot = ClusterSnapshot(
+        pods=[
+            _pod(
+                "excessive",
+                spec={
+                    "containers": [
+                        {
+                            "name": "app",
+                            "securityContext": {"capabilities": {"add": ["SYS_ADMIN"]}},
+                        }
+                    ]
+                },
+            )
+        ],
+        nodes=[],
+        namespaces=[],
+        cluster_role_bindings=[],
+    )
+    sec013 = [r for r in run_security_checks(snapshot) if r.check_id == "SEC-013"]
+    assert [(r.resource, r.status, r.severity, r.category) for r in sec013] == [
+        ("prod/excessive/app", "FAIL", "HIGH", "security")
+    ]
+    assert CHECK_DESCRIPTIONS["SEC-013"][:2] == ("security", "HIGH")
