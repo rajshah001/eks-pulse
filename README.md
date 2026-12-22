@@ -95,7 +95,7 @@ exit=2
 ### CLI Options
 
 ```text
-eks-pulse scan --input-dir DIR [--output report.html] [--format html|json|table] [--live] [--expect-karpenter] [--min-score 80]
+eks-pulse scan --input-dir DIR [--output report.html] [--format html|json|sarif|table] [--live] [--expect-karpenter] [--min-score 80]
 ```
 
 Exit codes:
