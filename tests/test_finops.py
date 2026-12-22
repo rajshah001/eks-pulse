@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
+from eks_pulse.collect import collect_dir
 from eks_pulse.finops import (
     build_node_inventory,
     check_karpenter_adoption,
     check_kubelet_version_skew,
     check_node_pressure,
     check_spot_share,
+    check_underutilized_nodes,
     parse_cpu_millicores,
     parse_memory_bytes,
+    run_finops_checks,
 )
+
+FIXTURE_DIR = Path(__file__).parent / "fixtures" / "small-cluster"
 
 
 def _node(
@@ -175,3 +182,74 @@ def test_build_node_inventory_right_sizing_hints_and_ec2_capacity() -> None:
     assert "underutilized" in by_name["node-idle"].right_sizing_hint
     assert by_name["node-balanced"].right_sizing_hint == "balanced"
     assert "overcommitted" in by_name["node-hot"].right_sizing_hint
+
+
+def test_fin005_underutilized_nodes_warns_only_when_both_dimensions_below() -> None:
+    nodes = [
+        _node("node-idle", cpu_alloc="2000m", mem_alloc="4Gi"),
+        _node("node-cpu-heavy", cpu_alloc="2000m", mem_alloc="4Gi"),
+        _node("node-mem-heavy", cpu_alloc="2000m", mem_alloc="4Gi"),
+    ]
+    pods = [
+        _scheduled_pod("p-idle", "node-idle", cpu="100m", memory="200Mi"),
+        _scheduled_pod("p-cpu", "node-cpu-heavy", cpu="1000m", memory="200Mi"),
+        _scheduled_pod("p-mem", "node-mem-heavy", cpu="100m", memory="2Gi"),
+    ]
+    results = check_underutilized_nodes(build_node_inventory(nodes, pods))
+    by_res = {r.resource: r for r in results}
+
+    assert by_res["node/node-idle"].check_id == "FIN-005"
+    assert by_res["node/node-idle"].status == "WARN"
+    assert by_res["node/node-idle"].severity == "MEDIUM"
+    assert by_res["node/node-idle"].category == "finops"
+    assert "CPU: 5.0%" in by_res["node/node-idle"].detail
+    assert "memory: 4.9%" in by_res["node/node-idle"].detail
+    assert by_res["node/node-cpu-heavy"].status == "PASS"
+    assert by_res["node/node-cpu-heavy"].severity == "MEDIUM"
+    assert by_res["node/node-cpu-heavy"].category == "finops"
+    assert by_res["node/node-mem-heavy"].status == "PASS"
+
+
+def test_fin005_threshold_is_exclusive_and_configurable() -> None:
+    nodes = [_node("node-edge", cpu_alloc="1000m", mem_alloc="4Gi")]
+    pods = [_scheduled_pod("p1", "node-edge", cpu="200m", memory="200Mi")]
+    inventory = build_node_inventory(nodes, pods)
+
+    at_default = check_underutilized_nodes(inventory)[0]
+    assert at_default.status == "PASS"
+    assert "CPU: 20.0%" in at_default.detail
+    assert "memory: 4.9%" in at_default.detail
+
+    raised = check_underutilized_nodes(inventory, min_request_pct=30.0)[0]
+    assert raised.status == "WARN"
+    assert "30%" in raised.detail
+
+
+def test_fin005_skips_nodes_reporting_no_allocatable_cpu_or_memory() -> None:
+    nodes = [
+        _node("node-idle", cpu_alloc="2000m", mem_alloc="4Gi"),
+        _node("node-no-capacity", cpu_alloc="0", mem_alloc="0"),
+        _node("node-no-cpu", cpu_alloc="0", mem_alloc="4Gi"),
+        _node("node-no-memory", cpu_alloc="2000m", mem_alloc="0"),
+    ]
+    pods = [_scheduled_pod("p1", "node-idle", cpu="100m", memory="200Mi")]
+    results = check_underutilized_nodes(build_node_inventory(nodes, pods))
+    assert [(r.resource, r.status) for r in results] == [("node/node-idle", "WARN")]
+
+
+def test_fin005_default_threshold_end_to_end_on_small_cluster_fixture() -> None:
+    snapshot = collect_dir(FIXTURE_DIR)
+    balanced = "node/ip-10-0-1-10.ec2.internal"  # 25.0% CPU, 25.0% memory
+    overcommitted = "node/ip-10-0-2-20.ec2.internal"  # 95.0% CPU, 92.8% memory
+
+    report = run_finops_checks(snapshot)
+    fin_ids = [r.check_id for r in report.results if r.check_id.startswith("FIN-")]
+    assert fin_ids == ["FIN-002", "FIN-003", "FIN-003", "FIN-005", "FIN-005", "FIN-004", "FIN-004"]
+    by_resource = {r.resource: r for r in report.results if r.check_id == "FIN-005"}
+    assert by_resource[balanced].status == "PASS"
+    assert by_resource[overcommitted].status == "PASS"
+
+    raised = run_finops_checks(snapshot, min_request_pct=30.0)
+    by_resource = {r.resource: r for r in raised.results if r.check_id == "FIN-005"}
+    assert by_resource[balanced].status == "WARN"
+    assert by_resource[overcommitted].status == "PASS"

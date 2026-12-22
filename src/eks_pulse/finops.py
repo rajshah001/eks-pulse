@@ -12,6 +12,7 @@ from eks_pulse.collect import ClusterSnapshot
 
 DEFAULT_MIN_SPOT_PCT: float = 60.0
 DEFAULT_MAX_REQUEST_PCT: float = 90.0
+DEFAULT_MIN_REQUEST_PCT: float = 20.0
 UNDERUTILIZED_PCT: float = 25.0
 
 _INSTANCE_TYPE_LABELS = (
@@ -615,12 +616,62 @@ def check_kubelet_version_skew(nodes: list[dict[str, Any]]) -> list[Result]:
     return results
 
 
+def check_underutilized_nodes(
+    inventory: list[NodeInventory],
+    *,
+    min_request_pct: float = DEFAULT_MIN_REQUEST_PCT,
+) -> list[Result]:
+    """FIN-005: Flag nodes whose requested CPU and memory are both below 20% of allocatable.
+
+    Nodes reporting no allocatable CPU or memory are skipped: a missing ratio reads as
+    0.0% rather than a measurement, and FIN-003 already reports nodes with no capacity.
+    """
+    results: list[Result] = []
+    for item in inventory:
+        if item.cpu_allocatable_millicores <= 0 or item.memory_allocatable_bytes <= 0:
+            continue
+
+        resource_id = format_resource_id("node", item.name)
+        if item.cpu_request_pct < min_request_pct and item.memory_request_pct < min_request_pct:
+            results.append(
+                Result(
+                    check_id="FIN-005",
+                    severity="MEDIUM",
+                    resource=resource_id,
+                    status="WARN",
+                    detail=(
+                        f"Requested resources below {min_request_pct:.0f}% of allocatable "
+                        f"for both CPU and memory (CPU: {item.cpu_request_pct:.1f}%, "
+                        f"memory: {item.memory_request_pct:.1f}%)."
+                    ),
+                    category="finops",
+                )
+            )
+        else:
+            results.append(
+                Result(
+                    check_id="FIN-005",
+                    severity="MEDIUM",
+                    resource=resource_id,
+                    status="PASS",
+                    detail=(
+                        f"Requested resources at or above {min_request_pct:.0f}% of allocatable "
+                        f"for CPU or memory (CPU: {item.cpu_request_pct:.1f}%, "
+                        f"memory: {item.memory_request_pct:.1f}%)."
+                    ),
+                    category="finops",
+                )
+            )
+    return results
+
+
 def run_finops_checks(
     snapshot: ClusterSnapshot,
     *,
     expect_karpenter: bool = False,
     min_spot_pct: float = DEFAULT_MIN_SPOT_PCT,
     max_request_pct: float = DEFAULT_MAX_REQUEST_PCT,
+    min_request_pct: float = DEFAULT_MIN_REQUEST_PCT,
 ) -> FinOpsReport:
     """Compute FinOps inventory, Spot share, right-sizing hints, and check results."""
     inventory = build_node_inventory(
@@ -645,6 +696,7 @@ def run_finops_checks(
             inventory=inventory,
         )
     )
+    results.extend(check_underutilized_nodes(inventory, min_request_pct=min_request_pct))
     results.extend(check_kubelet_version_skew(snapshot.nodes))
 
     return FinOpsReport(
