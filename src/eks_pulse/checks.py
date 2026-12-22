@@ -57,6 +57,7 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
     ),
+    "SEC-016": ("security", "MEDIUM", "Container does not set readOnlyRootFilesystem=true"),
     "FIN-001": (
         "finops",
         "MEDIUM",
@@ -556,6 +557,37 @@ def check_cluster_admin_bindings(
     return results
 
 
+def check_read_only_root_filesystem(pods: list[dict[str, Any]]) -> list[Result]:
+    """SEC-016: Flag containers that do not explicitly set readOnlyRootFilesystem=true."""
+    results: list[Result] = []
+    for pod in pods:
+        for resource_id, container, _ in _iter_pod_containers(pod):
+            sec_ctx = _as_dict(container.get("securityContext"))
+            if sec_ctx.get("readOnlyRootFilesystem") is True:
+                results.append(
+                    Result(
+                        check_id="SEC-016",
+                        severity="MEDIUM",
+                        resource=resource_id,
+                        status="PASS",
+                        detail="Container sets readOnlyRootFilesystem=true.",
+                        category="security",
+                    )
+                )
+            else:
+                results.append(
+                    Result(
+                        check_id="SEC-016",
+                        severity="MEDIUM",
+                        resource=resource_id,
+                        status="FAIL",
+                        detail="Container does not set readOnlyRootFilesystem=true.",
+                        category="security",
+                    )
+                )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +599,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_read_only_root_filesystem(snapshot.pods))
     return results

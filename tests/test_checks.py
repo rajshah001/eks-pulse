@@ -9,12 +9,15 @@ from eks_pulse.checks import (
     check_host_namespaces,
     check_namespace_pod_security,
     check_privileged_containers,
+    check_read_only_root_filesystem,
     check_resource_limits,
     check_run_as_non_root,
     format_resource_id,
+    run_security_checks,
     sanitize_name,
     sanitize_text,
 )
+from eks_pulse.collect import ClusterSnapshot
 
 
 def _pod(
@@ -301,3 +304,121 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-016: readOnlyRootFilesystem: true ---
+
+
+def test_sec016_read_only_root_filesystem_true_false_unset() -> None:
+    pods = [
+        _pod(
+            "clean",
+            spec={
+                "containers": [{"name": "app", "securityContext": {"readOnlyRootFilesystem": True}}]
+            },
+        ),
+        _pod(
+            "writable",
+            spec={
+                "containers": [
+                    {"name": "app", "securityContext": {"readOnlyRootFilesystem": False}}
+                ]
+            },
+        ),
+        _pod(
+            "unset",
+            spec={"containers": [{"name": "app", "securityContext": {"runAsUser": 1000}}]},
+        ),
+        _pod(
+            "explicit-null",
+            spec={
+                "containers": [{"name": "app", "securityContext": {"readOnlyRootFilesystem": None}}]
+            },
+        ),
+    ]
+    results = check_read_only_root_filesystem(pods)
+    by_res = {r.resource: r for r in results}
+    assert len(results) == 4
+    assert by_res["prod/clean/app"].status == "PASS"
+    assert by_res["prod/clean/app"].check_id == "SEC-016"
+    assert by_res["prod/clean/app"].severity == "MEDIUM"
+    assert by_res["prod/clean/app"].category == "security"
+    assert by_res["prod/writable/app"].status == "FAIL"
+    assert (
+        by_res["prod/writable/app"].detail == "Container does not set readOnlyRootFilesystem=true."
+    )
+    assert by_res["prod/unset/app"].status == "FAIL"
+    assert by_res["prod/explicit-null/app"].status == "FAIL"
+
+
+def test_sec016_missing_security_context_fails() -> None:
+    pods = [
+        _pod("no-context", spec={"containers": [{"name": "app"}]}),
+        _pod("null-context", spec={"containers": [{"name": "app", "securityContext": None}]}),
+    ]
+    results = check_read_only_root_filesystem(pods)
+    assert [(r.resource, r.status) for r in results] == [
+        ("prod/no-context/app", "FAIL"),
+        ("prod/null-context/app", "FAIL"),
+    ]
+
+
+def test_sec016_init_and_ephemeral_containers_are_checked() -> None:
+    pods = [
+        _pod(
+            "mixed",
+            spec={
+                "containers": [
+                    {"name": "app", "securityContext": {"readOnlyRootFilesystem": True}}
+                ],
+                "initContainers": [
+                    {"name": "setup", "securityContext": {"readOnlyRootFilesystem": True}},
+                    {"name": "migrate"},
+                ],
+                "ephemeralContainers": [
+                    {"name": "debugger", "securityContext": {"readOnlyRootFilesystem": False}}
+                ],
+            },
+        )
+    ]
+    results = check_read_only_root_filesystem(pods)
+    assert len(results) == 4
+    assert {r.resource: r.status for r in results} == {
+        "prod/mixed/app": "PASS",
+        "prod/mixed/init:setup": "PASS",
+        "prod/mixed/init:migrate": "FAIL",
+        "prod/mixed/ephemeral:debugger": "FAIL",
+    }
+
+
+def test_sec016_ignores_pod_level_context_and_non_boolean_values() -> None:
+    pods = [
+        _pod(
+            "inherited",
+            spec={
+                "securityContext": {"readOnlyRootFilesystem": True},
+                "containers": [
+                    {"name": "no-context"},
+                    {"name": "string-true", "securityContext": {"readOnlyRootFilesystem": "true"}},
+                    {"name": "int-one", "securityContext": {"readOnlyRootFilesystem": 1}},
+                ],
+            },
+        )
+    ]
+    results = check_read_only_root_filesystem(pods)
+    assert {r.resource: r.status for r in results} == {
+        "prod/inherited/no-context": "FAIL",
+        "prod/inherited/string-true": "FAIL",
+        "prod/inherited/int-one": "FAIL",
+    }
+
+
+def test_sec016_is_included_in_run_security_checks() -> None:
+    snapshot = ClusterSnapshot(
+        pods=[_pod("app", spec={"containers": [{"name": "app"}]})],
+        nodes=[],
+        namespaces=[],
+        cluster_role_bindings=[],
+    )
+    sec016 = [r for r in run_security_checks(snapshot) if r.check_id == "SEC-016"]
+    assert [(r.resource, r.status) for r in sec016] == [("prod/app/app", "FAIL")]
