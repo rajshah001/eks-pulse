@@ -57,6 +57,7 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
     ),
+    "SEC-015": ("security", "MEDIUM", "Container seccomp profile is Unconfined or unset"),
     "FIN-001": (
         "finops",
         "MEDIUM",
@@ -556,6 +557,41 @@ def check_cluster_admin_bindings(
     return results
 
 
+def check_seccomp_profile(pods: list[dict[str, Any]]) -> list[Result]:
+    """SEC-015: Flag containers with an Unconfined seccomp profile, or none set (WARN)."""
+    results: list[Result] = []
+    for pod in pods:
+        for resource_id, container, spec in _iter_pod_containers(pod):
+            pod_sc = _as_dict(spec.get("securityContext"))
+            ctr_sc = _as_dict(container.get("securityContext"))
+            ctr_profile = _as_dict(ctr_sc.get("seccompProfile"))
+            pod_profile = _as_dict(pod_sc.get("seccompProfile"))
+            profile_type = sanitize_name((ctr_profile or pod_profile).get("type"), fallback="")
+
+            if profile_type == "Unconfined":
+                status, detail = "FAIL", "Container runs with seccompProfile.type=Unconfined."
+            elif not profile_type:
+                status, detail = (
+                    "WARN",
+                    "Container does not set seccompProfile.type at the container or pod level; "
+                    "a namespace or cluster default may still apply.",
+                )
+            else:
+                status, detail = "PASS", f"Container uses seccomp profile type '{profile_type}'."
+
+            results.append(
+                Result(
+                    check_id="SEC-015",
+                    severity="MEDIUM",
+                    resource=resource_id,
+                    status=status,
+                    detail=detail,
+                    category="security",
+                )
+            )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -563,6 +599,7 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_host_namespaces(snapshot.pods))
     results.extend(check_run_as_non_root(snapshot.pods))
     results.extend(check_allow_privilege_escalation(snapshot.pods))
+    results.extend(check_seccomp_profile(snapshot.pods))
     results.extend(check_resource_limits(snapshot.pods))
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
