@@ -121,6 +121,8 @@ To include EC2 Spot share scoring in an offline snapshot directory, save AWS EC2
 aws ec2 describe-instances --output json > snapshot-dir/ec2_instances.json
 ```
 
+To score EKS Pod Identity associations (`SEC-010`), save them in the same directory as `pod_identity_associations.json`: a JSON array (or an object with an `associations` array) where each entry carries `associationArn`, `roleArn`, `serviceAccount`, and `namespace`, plus optional IAM details for the role: `assumeRolePolicyDocument` (the decoded trust policy object), `attachedPolicyArns` (a list of attached policy ARNs), and `inlinePolicyStatements` (a list of inline policy statements). A missing file skips the check; an entry that omits all three IAM fields passes with a note that its role was not evaluated, and an IAM field with the wrong JSON type is rejected as invalid input.
+
 Note: live cluster execution is verified in the test suite only by mocking `subprocess.run`; it has not been run against a live EKS cluster during build verification.
 
 ## Checks and Scoring
@@ -137,6 +139,7 @@ Each check result is weighted by severity (`CRITICAL=4`, `HIGH=3`, `MEDIUM=2`, `
 | `SEC-006` | Security | `MEDIUM` | Pod uses the `default` ServiceAccount without `automountServiceAccountToken: false` |
 | `SEC-007` | Security | `MEDIUM` | Namespace is missing the `pod-security.kubernetes.io/enforce` label (`WARN` if set to `privileged`) |
 | `SEC-008` | Security | `CRITICAL` | `ClusterRoleBinding` grants `cluster-admin` or `system:masters` to a non-system subject |
+| `SEC-010` | Security | `HIGH` | EKS Pod Identity association whose IAM role has an unscoped trust policy (`Allow` statement with a wildcard `Principal` or no `Condition`) or administrator access (`AdministratorAccess` attached, or an inline `Allow` statement with `Action: *` on `Resource: *`); `WARN` when a `:sub` condition uses `StringLike` with `*` or no `aws:SourceAccount` condition is set (when `pod_identity_associations.json` is provided) |
 | `FIN-001` | FinOps | `MEDIUM` | No node carries a `karpenter.sh/nodepool` label when `--expect-karpenter` is enabled |
 | `FIN-002` | FinOps | `MEDIUM` | Active EC2 Spot instance share is below the `60%` threshold (when `ec2_instances.json` is provided) |
 | `FIN-003` | FinOps | `HIGH` | Node requested CPU or memory exceeds `90%` of `status.allocatable` |
