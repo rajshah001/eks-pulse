@@ -102,7 +102,7 @@ Exit codes:
 
 - `0`: scan completed and overall score is greater than or equal to `--min-score`
 - `2`: scan completed (report still written if `--output` is set) and overall score is below `--min-score`
-- `1`: invalid arguments, missing/unreadable manifests, invalid JSON, or `kubectl` failure in `--live` mode (a failed NodePool read is skipped instead)
+- `1`: invalid arguments, missing/unreadable manifests, invalid JSON, or `kubectl` failure in `--live` mode (a failed EC2NodeClass read is skipped instead)
 
 ## Live Collection (`--live`)
 
@@ -114,9 +114,9 @@ Exact commands executed by `collect_live()` (each saved as raw JSON):
 2. `kubectl get nodes -o json` -> `nodes.json`
 3. `kubectl get namespaces -o json` -> `namespaces.json`
 4. `kubectl get clusterrolebindings -o json` -> `clusterrolebindings.json`
-5. `kubectl get nodepools.karpenter.sh -o json` -> `karpenter_nodepools.json` (best effort)
+5. `kubectl get ec2nodeclasses.karpenter.k8s.aws -o json` -> `karpenter_ec2nodeclasses.json` (best effort)
 
-The fifth read is best effort: when it fails, for example because the `karpenter.sh` CRD is not installed or the caller may not list NodePools, it is skipped and the scan continues without `karpenter_nodepools.json`.
+The fifth read is best effort: when it fails, for example because the `karpenter.k8s.aws` CRD is not installed or the caller may not list EC2NodeClasses, it is skipped and the scan continues without `karpenter_ec2nodeclasses.json`.
 
 To include EC2 Spot share scoring in an offline snapshot directory, save AWS EC2 inventory alongside those files as `ec2_instances.json`:
 
@@ -124,13 +124,13 @@ To include EC2 Spot share scoring in an offline snapshot directory, save AWS EC2
 aws ec2 describe-instances --output json > snapshot-dir/ec2_instances.json
 ```
 
-To check Karpenter NodePool instance metadata exposure (`SEC-011`), save the NodePools alongside those files as `karpenter_nodepools.json`:
+To check Karpenter EC2NodeClass instance metadata exposure (`SEC-011`), save the EC2NodeClasses alongside those files as `karpenter_ec2nodeclasses.json`:
 
 ```bash
-kubectl get nodepools.karpenter.sh -o json > snapshot-dir/karpenter_nodepools.json
+kubectl get ec2nodeclasses.karpenter.k8s.aws -o json > snapshot-dir/karpenter_ec2nodeclasses.json
 ```
 
-When `karpenter_nodepools.json` is absent or its `items` list is empty, `SEC-011` is skipped: it emits no results and does not affect the score or the exit code. A malformed file (invalid JSON, a missing or non-array `items`, or a non-object entry) is rejected with exit code `1`, like the other manifests.
+When `karpenter_ec2nodeclasses.json` is absent or its `items` list is empty, `SEC-011` is skipped: it emits no results and does not affect the score or the exit code. A malformed file (invalid JSON, a missing or non-array `items`, or a non-object entry) is rejected with exit code `1`, like the other manifests.
 
 Note: live cluster execution is verified in the test suite only by mocking `subprocess.run`; it has not been run against a live EKS cluster during build verification.
 
@@ -148,7 +148,7 @@ Each check result is weighted by severity (`CRITICAL=4`, `HIGH=3`, `MEDIUM=2`, `
 | `SEC-006` | Security | `MEDIUM` | Pod uses the `default` ServiceAccount without `automountServiceAccountToken: false` |
 | `SEC-007` | Security | `MEDIUM` | Namespace is missing the `pod-security.kubernetes.io/enforce` label (`WARN` if set to `privileged`) |
 | `SEC-008` | Security | `CRITICAL` | `ClusterRoleBinding` grants `cluster-admin` or `system:masters` to a non-system subject |
-| `SEC-011` | Security | `MEDIUM` | Karpenter NodePool sets `spec.template.spec.metadataOptions.httpTokens: optional` (allows IMDSv1), or sets `httpPutResponseHopLimit` above `1` or `ssh.localPort` (`WARN`; an omitted `metadataOptions` passes on Karpenter's `required`, one-hop defaults) (when `karpenter_nodepools.json` is provided) |
+| `SEC-011` | Security | `MEDIUM` | Karpenter `EC2NodeClass` sets `spec.metadataOptions.httpTokens: optional` (allows IMDSv1), or sets `httpPutResponseHopLimit` above `1` (`WARN`; an omitted `metadataOptions` passes on the CRD default of `required`) (when `karpenter_ec2nodeclasses.json` is provided) |
 | `FIN-001` | FinOps | `MEDIUM` | No node carries a `karpenter.sh/nodepool` label when `--expect-karpenter` is enabled |
 | `FIN-002` | FinOps | `MEDIUM` | Active EC2 Spot instance share is below the `60%` threshold (when `ec2_instances.json` is provided) |
 | `FIN-003` | FinOps | `HIGH` | Node requested CPU or memory exceeds `90%` of `status.allocatable` |
@@ -162,7 +162,7 @@ Each check result is weighted by severity (`CRITICAL=4`, `HIGH=3`, `MEDIUM=2`, `
 - **Kubelet data comes from the Node object**: kubelet version skew and allocatable capacity are read from `Node.status.nodeInfo.kubeletVersion` and `Node.status.allocatable`, not queried from kubelet endpoints.
 - **Requests-based right-sizing hints**: node CPU and memory percentages compare active pod `resources.requests` against node `status.allocatable`, not real-time utilization metrics from Metrics Server or Prometheus.
 - **Optional EC2 Spot data**: Spot share is only evaluated when an `ec2_instances.json` file from `aws ec2 describe-instances --output json` is present in `--input-dir`.
-- **Optional Karpenter NodePool data**: `SEC-011` is only evaluated when a `karpenter_nodepools.json` file from `kubectl get nodepools.karpenter.sh -o json` is present in `--input-dir`, and it reads only `spec.template.spec.metadataOptions` and `spec.template.spec.ssh.localPort` on each NodePool. The Karpenter CRDs published from v0.31 through v1.15 define neither field on a NodePool: instance metadata options live on the `EC2NodeClass` (`spec.metadataOptions`), which `eks-pulse` does not read. On those clusters every NodePool passes on the defaults, so a permissive `EC2NodeClass` is not detected.
+- **Optional Karpenter EC2NodeClass data**: `SEC-011` is only evaluated when a `karpenter_ec2nodeclasses.json` file from `kubectl get ec2nodeclasses.karpenter.k8s.aws -o json` is present in `--input-dir`, and it reads only `spec.metadataOptions` on each `EC2NodeClass`. Results are reported per `EC2NodeClass`; the `NodePool`s that reference one through `spec.template.spec.nodeClassRef` are not listed. An omitted `httpPutResponseHopLimit` is not flagged: the v1 CRD defaults it to `1`, but the v1beta1 CRD served through Karpenter v1.0 defaulted it to `2`. A `kubectl get` snapshot carries the defaulted value, so only a hand-supplied manifest that omits it can pass unflagged on those releases.
 
 ## License
 

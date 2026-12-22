@@ -26,12 +26,12 @@ LIVE_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 EC2_FILENAME = "ec2_instances.json"
-KARPENTER_NODEPOOLS_FILENAME = "karpenter_nodepools.json"
+KARPENTER_EC2NODECLASSES_FILENAME = "karpenter_ec2nodeclasses.json"
 
 # Kept out of LIVE_COMMANDS because collect_dir() treats every file there as required.
 KARPENTER_LIVE_COMMAND: tuple[str, tuple[str, ...]] = (
-    KARPENTER_NODEPOOLS_FILENAME,
-    ("kubectl", "get", "nodepools.karpenter.sh", "-o", "json"),
+    KARPENTER_EC2NODECLASSES_FILENAME,
+    ("kubectl", "get", "ec2nodeclasses.karpenter.k8s.aws", "-o", "json"),
 )
 
 _VALID_CONTEXT_RE = re.compile(r"^[A-Za-z0-9._:/@-]+$")
@@ -39,14 +39,14 @@ _VALID_CONTEXT_RE = re.compile(r"^[A-Za-z0-9._:/@-]+$")
 
 @dataclass(frozen=True)
 class ClusterSnapshot:
-    """Parsed Kubernetes manifests and optional EC2 and Karpenter NodePool inventories."""
+    """Parsed Kubernetes manifests and optional EC2 and Karpenter EC2NodeClass inventories."""
 
     pods: list[dict[str, Any]]
     nodes: list[dict[str, Any]]
     namespaces: list[dict[str, Any]]
     cluster_role_bindings: list[dict[str, Any]]
     ec2_instances: list[dict[str, Any]] | None = None
-    karpenter_nodepools: list[dict[str, Any]] | None = None
+    karpenter_ec2nodeclasses: list[dict[str, Any]] | None = None
 
 
 def _parse_k8s_list(data: Any, source: Path) -> list[dict[str, Any]]:
@@ -140,10 +140,10 @@ def collect_dir(path: str | Path) -> ClusterSnapshot:
         ec2_data = _load_json_file(ec2_path)
         ec2_instances = _parse_ec2_instances(ec2_data, ec2_path)
 
-    karpenter_path = directory / KARPENTER_NODEPOOLS_FILENAME
-    karpenter_nodepools: list[dict[str, Any]] | None = None
-    if karpenter_path.is_file():
-        karpenter_nodepools = _parse_k8s_list(_load_json_file(karpenter_path), karpenter_path)
+    nodeclass_path = directory / KARPENTER_EC2NODECLASSES_FILENAME
+    karpenter_ec2nodeclasses: list[dict[str, Any]] | None = None
+    if nodeclass_path.is_file():
+        karpenter_ec2nodeclasses = _parse_k8s_list(_load_json_file(nodeclass_path), nodeclass_path)
 
     return ClusterSnapshot(
         pods=manifests["pods.json"],
@@ -151,7 +151,7 @@ def collect_dir(path: str | Path) -> ClusterSnapshot:
         namespaces=manifests["namespaces.json"],
         cluster_role_bindings=manifests["clusterrolebindings.json"],
         ec2_instances=ec2_instances,
-        karpenter_nodepools=karpenter_nodepools,
+        karpenter_ec2nodeclasses=karpenter_ec2nodeclasses,
     )
 
 
@@ -226,7 +226,7 @@ def collect_live(
             timeout=timeout,
         )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-        # Best effort: when the read fails (for example, the karpenter.sh CRD is not
+        # Best effort: when the read fails (for example, the karpenter.k8s.aws CRD is not
         # installed), skip the optional snapshot instead of failing the whole scan.
         pass
     else:

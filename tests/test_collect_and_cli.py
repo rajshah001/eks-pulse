@@ -59,7 +59,7 @@ def test_collect_live_runs_readonly_kubectl_commands_without_shell(tmp_path: Pat
         snapshot = collect_live(tmp_path, context="staging-eks")
 
     assert snapshot.pods == []
-    # Four required reads plus the best-effort Karpenter NodePool read.
+    # Four required reads plus the best-effort Karpenter EC2NodeClass read.
     assert mock_run.call_count == len(LIVE_COMMANDS) + 1
 
     for call_args, (filename, expected_base) in zip(

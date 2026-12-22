@@ -60,7 +60,7 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
     "SEC-011": (
         "security",
         "MEDIUM",
-        "Karpenter NodePool allows IMDSv1 or exposes instance metadata beyond one hop",
+        "Karpenter EC2NodeClass allows IMDSv1 or exposes instance metadata beyond one hop",
     ),
     "FIN-001": (
         "finops",
@@ -561,48 +561,65 @@ def check_cluster_admin_bindings(
     return results
 
 
-def check_karpenter_nodepools(nodepools: list[dict[str, Any]] | None) -> list[Result]:
-    """SEC-011: Flag Karpenter NodePools that allow IMDSv1 or widen metadata exposure.
+def check_karpenter_ec2nodeclasses(ec2nodeclasses: list[dict[str, Any]] | None) -> list[Result]:
+    """SEC-011: Flag Karpenter EC2NodeClasses that allow IMDSv1 or widen metadata exposure.
 
-    ``nodepools`` is ``None`` when ``karpenter_nodepools.json`` was not supplied; an
-    absent or empty list emits no results. Karpenter defaults to ``httpTokens: required``
-    and a hop limit of 1, so a NodePool that omits ``metadataOptions`` passes.
+    ``ec2nodeclasses`` is ``None`` when ``karpenter_ec2nodeclasses.json`` was not supplied; an
+    absent or empty list emits no results. The EC2NodeClass CRD defaults ``httpTokens`` to
+    ``required``, so a class that omits it passes on that default, not on a setting of its own.
     """
     results: list[Result] = []
-    for nodepool in nodepools or []:
-        meta = _as_dict(nodepool.get("metadata"))
-        nodepool_name = sanitize_name(meta.get("name"), fallback="unknown-nodepool")
-        template = _as_dict(_as_dict(nodepool.get("spec")).get("template"))
-        template_spec = _as_dict(template.get("spec"))
-        metadata_options = _as_dict(template_spec.get("metadataOptions"))
-        ssh = _as_dict(template_spec.get("ssh"))
+    for nodeclass in ec2nodeclasses or []:
+        meta = _as_dict(nodeclass.get("metadata"))
+        name = sanitize_name(meta.get("name"), fallback="unknown-ec2nodeclass")
+        options = _as_dict(_as_dict(nodeclass.get("spec")).get("metadataOptions"))
+        http_tokens = options.get("httpTokens")
+        hop_limit = options.get("httpPutResponseHopLimit")
+        tokens = http_tokens.lower() if isinstance(http_tokens, str) else None
+        hop_is_number = isinstance(hop_limit, (int, float)) and not isinstance(hop_limit, bool)
 
-        http_tokens = metadata_options.get("httpTokens")
-        hop_limit = metadata_options.get("httpPutResponseHopLimit")
-        exposed: list[str] = []
-        if isinstance(hop_limit, (int, float)) and hop_limit > 1:
-            exposed.append(f"metadataOptions.httpPutResponseHopLimit={hop_limit} (beyond one hop)")
-        if ssh.get("localPort") is not None:
-            exposed.append("ssh.localPort")
+        unrecognized: list[str] = []
+        if http_tokens is not None and tokens not in {"optional", "required"}:
+            unrecognized.append(f"httpTokens={sanitize_name(http_tokens, fallback='unknown')}")
+        if hop_limit is not None and not hop_is_number:
+            unrecognized.append(
+                f"httpPutResponseHopLimit={sanitize_name(hop_limit, fallback='unknown')}"
+            )
 
-        if isinstance(http_tokens, str) and http_tokens.strip().lower() == "optional":
+        if tokens == "optional":
             status: Status = "FAIL"
-            detail = "NodePool sets metadataOptions.httpTokens=optional, allowing IMDSv1."
-        elif exposed:
+            detail = "EC2NodeClass sets metadataOptions.httpTokens=optional, allowing IMDSv1."
+        elif hop_is_number and hop_limit > 1:
             status = "WARN"
-            detail = f"NodePool sets {' and '.join(exposed)}."
+            detail = (
+                f"EC2NodeClass sets metadataOptions.httpPutResponseHopLimit={hop_limit}, "
+                "exposing instance metadata beyond one hop."
+            )
+        elif unrecognized:
+            status = "WARN"
+            detail = (
+                "EC2NodeClass sets metadataOptions values eks-pulse does not recognize: "
+                f"{', '.join(unrecognized)}."
+            )
         else:
             status = "PASS"
-            detail = (
-                "NodePool requires IMDSv2 tokens with a one-hop metadata limit "
-                "(explicit or Karpenter default)."
-            )
+            if tokens == "required":
+                tokens_clause = "requires IMDSv2 (metadataOptions.httpTokens=required)"
+            else:
+                tokens_clause = (
+                    "relies on the CRD default for metadataOptions.httpTokens (required, so IMDSv2)"
+                )
+            if hop_is_number:
+                hop_clause = f"sets httpPutResponseHopLimit={hop_limit}"
+            else:
+                hop_clause = "relies on the CRD default for httpPutResponseHopLimit (1 on v1)"
+            detail = f"EC2NodeClass {tokens_clause} and {hop_clause}."
 
         results.append(
             Result(
                 check_id="SEC-011",
                 severity="MEDIUM",
-                resource=format_resource_id("nodepool", nodepool_name),
+                resource=format_resource_id("ec2nodeclass", name),
                 status=status,
                 detail=detail,
                 category="security",
@@ -622,5 +639,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
-    results.extend(check_karpenter_nodepools(snapshot.karpenter_nodepools))
+    results.extend(check_karpenter_ec2nodeclasses(snapshot.karpenter_ec2nodeclasses))
     return results
