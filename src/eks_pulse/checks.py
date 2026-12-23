@@ -57,6 +57,7 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
     ),
+    "SEC-032": ("security", "MEDIUM", "Pod has ephemeral (debug) containers attached"),
     "FIN-001": (
         "finops",
         "MEDIUM",
@@ -556,6 +557,35 @@ def check_cluster_admin_bindings(
     return results
 
 
+def check_ephemeral_containers(pods: list[dict[str, Any]]) -> list[Result]:
+    """SEC-032: Flag pods with ephemeral (debug) containers outside system namespaces."""
+    results: list[Result] = []
+    for pod in pods:
+        namespace, pod_name, spec = _pod_meta(pod)
+        if namespace in _SYSTEM_NAMESPACES:
+            continue
+
+        resource_id = format_resource_id(namespace, pod_name)
+        ephemeral = _as_list(spec.get("ephemeralContainers"))
+        if ephemeral:
+            names = [sanitize_name(raw.get("name")) for raw in ephemeral if isinstance(raw, dict)]
+            listed = ", ".join(names) or "unreadable entries"
+            detail = f"Pod has ephemeral container(s) attached: {listed}."
+        else:
+            detail = "Pod has no ephemeral containers."
+        results.append(
+            Result(
+                check_id="SEC-032",
+                severity="MEDIUM",
+                resource=resource_id,
+                status="FAIL" if ephemeral else "PASS",
+                detail=detail,
+                category="security",
+            )
+        )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +597,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_ephemeral_containers(snapshot.pods))
     return results
