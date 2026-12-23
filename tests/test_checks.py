@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from eks_pulse.checks import (
+    CHECK_DESCRIPTIONS,
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
     check_default_service_account,
     check_host_namespaces,
+    check_ingress_tls,
     check_namespace_pod_security,
     check_privileged_containers,
     check_resource_limits,
     check_run_as_non_root,
     format_resource_id,
+    run_security_checks,
     sanitize_name,
     sanitize_text,
 )
+from eks_pulse.collect import ClusterSnapshot
 
 
 def _pod(
@@ -25,6 +31,22 @@ def _pod(
     return {
         "metadata": {"name": name, "namespace": namespace},
         "spec": spec or {},
+    }
+
+
+def _ingress(
+    name: str = "web",
+    namespace: str = "prod",
+    *,
+    tls: list[dict] | None = None,
+    hosts: tuple[str | None, ...] = ("app.example.com",),
+) -> dict:
+    return {
+        "metadata": {"name": name, "namespace": namespace},
+        "spec": {
+            "rules": [{} if host is None else {"host": host} for host in hosts],
+            **({"tls": tls} if tls is not None else {}),
+        },
     }
 
 
@@ -301,3 +323,80 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-029: Ingress TLS ---
+
+
+def test_sec029_ingress_tls_pass_warn_fail() -> None:
+    ingresses = [
+        _ingress(
+            "covered",
+            tls=[{"hosts": ["app.example.com", "api.example.com"], "secretName": "web-tls"}],
+            hosts=("app.example.com", "api.example.com"),
+        ),
+        _ingress(
+            "default-cert",
+            tls=[{"hosts": ["other.example.com"]}, {"secretName": "wildcard-tls"}],
+        ),
+        _ingress("empty-hosts", tls=[{"hosts": [], "secretName": "wildcard-tls"}]),
+        _ingress(
+            "partly-covered",
+            tls=[{"hosts": ["api.example.com"], "secretName": "api-tls"}],
+            hosts=("app.example.com", "api.example.com", "app.example.com"),
+        ),
+        _ingress("empty-tls", tls=[]),
+        _ingress("no-tls"),
+    ]
+    results = check_ingress_tls(ingresses)
+    by_res = {r.resource: r for r in results}
+
+    assert by_res["prod/covered"].status == "PASS"
+    assert by_res["prod/default-cert"].status == "PASS"
+    assert by_res["prod/empty-hosts"].status == "PASS"
+    assert by_res["prod/partly-covered"].status == "WARN"
+    assert by_res["prod/partly-covered"].detail.count("app.example.com") == 1
+    assert "api.example.com" not in by_res["prod/partly-covered"].detail
+    assert by_res["prod/empty-tls"].status == "FAIL"
+    assert by_res["prod/no-tls"].status == "FAIL"
+    assert {(r.check_id, r.severity, r.category) for r in results} == {
+        ("SEC-029", "MEDIUM", "security")
+    }
+
+
+def test_sec029_emits_no_results_without_ingresses() -> None:
+    assert check_ingress_tls(None) == []
+    assert check_ingress_tls([]) == []
+
+
+def test_sec029_ignores_hostless_rules_and_non_object_tls_entries() -> None:
+    ingresses = [
+        _ingress(
+            "catch-all", tls=[{"hosts": ["app.example.com"]}], hosts=("app.example.com", None)
+        ),
+        _ingress("malformed-tls", tls=[None]),
+    ]
+    assert [(r.resource, r.status) for r in check_ingress_tls(ingresses)] == [
+        ("prod/catch-all", "PASS"),
+        ("prod/malformed-tls", "FAIL"),
+    ]
+
+
+def test_run_security_checks_runs_sec029_only_when_ingresses_are_present() -> None:
+    assert CHECK_DESCRIPTIONS["SEC-029"][:2] == ("security", "MEDIUM")
+
+    snapshot = ClusterSnapshot(pods=[], nodes=[], namespaces=[], cluster_role_bindings=[])
+    assert run_security_checks(snapshot) == []
+
+    with_ingresses = replace(
+        snapshot,
+        ingresses=[
+            _ingress("no-tls"),
+            _ingress("covered", tls=[{"hosts": ["app.example.com"]}]),
+        ],
+    )
+    results = run_security_checks(with_ingresses)
+    assert [(r.check_id, r.resource, r.status) for r in results] == [
+        ("SEC-029", "prod/no-tls", "FAIL"),
+        ("SEC-029", "prod/covered", "PASS"),
+    ]

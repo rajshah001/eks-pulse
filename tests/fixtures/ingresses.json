@@ -1,0 +1,99 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "apiVersion": "networking.k8s.io/v1",
+      "kind": "Ingress",
+      "metadata": {
+        "name": "web-tls-pass",
+        "namespace": "payments"
+      },
+      "spec": {
+        "ingressClassName": "alb",
+        "tls": [
+          {
+            "hosts": ["app.example.com", "api.example.com"],
+            "secretName": "payments-tls"
+          }
+        ],
+        "rules": [
+          {
+            "host": "app.example.com",
+            "http": {"paths": [{"path": "/", "pathType": "Prefix", "backend": {"service": {"name": "web", "port": {"number": 80}}}}]}
+          },
+          {
+            "host": "api.example.com",
+            "http": {"paths": [{"path": "/", "pathType": "Prefix", "backend": {"service": {"name": "api", "port": {"number": 80}}}}]}
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "networking.k8s.io/v1",
+      "kind": "Ingress",
+      "metadata": {
+        "name": "shop-default-cert-pass",
+        "namespace": "payments"
+      },
+      "spec": {
+        "ingressClassName": "alb",
+        "tls": [
+          {
+            "secretName": "shop-wildcard-tls"
+          }
+        ],
+        "rules": [
+          {
+            "host": "shop.example.com",
+            "http": {"paths": [{"path": "/", "pathType": "Prefix", "backend": {"service": {"name": "shop", "port": {"number": 80}}}}]}
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "networking.k8s.io/v1",
+      "kind": "Ingress",
+      "metadata": {
+        "name": "api-partial-warn",
+        "namespace": "legacy"
+      },
+      "spec": {
+        "ingressClassName": "alb",
+        "tls": [
+          {
+            "hosts": ["api.example.com"],
+            "secretName": "api-tls"
+          }
+        ],
+        "rules": [
+          {
+            "host": "api.example.com",
+            "http": {"paths": [{"path": "/", "pathType": "Prefix", "backend": {"service": {"name": "api", "port": {"number": 80}}}}]}
+          },
+          {
+            "host": "docs.example.com",
+            "http": {"paths": [{"path": "/", "pathType": "Prefix", "backend": {"service": {"name": "docs", "port": {"number": 80}}}}]}
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "networking.k8s.io/v1",
+      "kind": "Ingress",
+      "metadata": {
+        "name": "web-cleartext-fail",
+        "namespace": "legacy"
+      },
+      "spec": {
+        "ingressClassName": "alb",
+        "rules": [
+          {
+            "host": "web.example.com",
+            "http": {"paths": [{"path": "/", "pathType": "Prefix", "backend": {"service": {"name": "web", "port": {"number": 80}}}}]}
+          }
+        ]
+      }
+    }
+  ]
+}
