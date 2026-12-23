@@ -57,6 +57,11 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
     ),
+    "SEC-037": (
+        "security",
+        "MEDIUM",
+        "Pod toleration with empty key and operator: Exists matches every taint",
+    ),
     "FIN-001": (
         "finops",
         "MEDIUM",
@@ -556,6 +561,53 @@ def check_cluster_admin_bindings(
     return results
 
 
+def check_wildcard_tolerations(pods: list[dict[str, Any]]) -> list[Result]:
+    """SEC-037: Flag non-system pods with a keyless operator=Exists toleration.
+
+    A toleration with an empty key and operator ``Exists`` matches every taint, so the pod
+    can land on quarantined, control-plane, or dedicated nodes. Pods in system namespaces
+    (CNI, kube-proxy) legitimately tolerate all taints and are not evaluated.
+    """
+    results: list[Result] = []
+    for pod in pods:
+        namespace, pod_name, spec = _pod_meta(pod)
+        if namespace in _SYSTEM_NAMESPACES:
+            continue
+        resource_id = format_resource_id(namespace, pod_name)
+        has_wildcard = any(
+            toleration.get("operator") == "Exists"
+            and not (isinstance(toleration.get("key"), str) and toleration["key"])
+            for toleration in _as_list(spec.get("tolerations"))
+            if isinstance(toleration, dict)
+        )
+        if has_wildcard:
+            results.append(
+                Result(
+                    check_id="SEC-037",
+                    severity="MEDIUM",
+                    resource=resource_id,
+                    status="FAIL",
+                    detail=(
+                        "Pod has a toleration with an empty key and operator: Exists, "
+                        "matching every taint."
+                    ),
+                    category="security",
+                )
+            )
+        else:
+            results.append(
+                Result(
+                    check_id="SEC-037",
+                    severity="MEDIUM",
+                    resource=resource_id,
+                    status="PASS",
+                    detail="Pod has no toleration with an empty key and operator: Exists.",
+                    category="security",
+                )
+            )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -565,6 +617,7 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_allow_privilege_escalation(snapshot.pods))
     results.extend(check_resource_limits(snapshot.pods))
     results.extend(check_default_service_account(snapshot.pods))
+    results.extend(check_wildcard_tolerations(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
     return results
