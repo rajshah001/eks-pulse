@@ -160,6 +160,7 @@ def test_cli_json_and_table_formats() -> None:
     assert table_res.stdout.count("eks-pulse Overall Score:") == 1
     assert "Category Summary" in table_res.stdout
     assert "Node Inventory" in table_res.stdout
+    assert "SEC-018" in table_res.stdout
 
 
 def test_end_to_end_html_contains_overall_score_and_all_fail_resources(tmp_path: Path) -> None:

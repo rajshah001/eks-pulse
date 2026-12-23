@@ -18,6 +18,8 @@ _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _UNSAFE_NAME_CHARS_RE = re.compile(r"[^A-Za-z0-9._:@-]+")
 _MULTI_UNDERSCORE_RE = re.compile(r"_+")
 _WHITESPACE_RE = re.compile(r"\s+")
+# OCI image digest, "<algorithm>:<encoded>", e.g. "sha256:<64 hex characters>".
+_IMAGE_DIGEST_RE = re.compile(r"[a-z0-9]+(?:[.+_-][a-z0-9]+)*:[A-Za-z0-9=_-]+")
 
 _SYSTEM_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease"})
 _ENFORCE_LABEL = "pod-security.kubernetes.io/enforce"
@@ -57,6 +59,7 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
     ),
+    "SEC-018": ("security", "MEDIUM", "Container image uses latest or an untagged reference"),
     "FIN-001": (
         "finops",
         "MEDIUM",
@@ -306,6 +309,55 @@ def check_allow_privilege_escalation(pods: list[dict[str, Any]]) -> list[Result]
                         resource=resource_id,
                         status="FAIL",
                         detail="Container does not set allowPrivilegeEscalation=false.",
+                        category="security",
+                    )
+                )
+    return results
+
+
+def _split_image_reference(image: Any) -> tuple[str, str]:
+    """Split an image reference into (tag, digest), either of which is "" when absent.
+
+    The tag is taken from the last path component only, so a registry port
+    (``registry:5000/app``) is not mistaken for a tag.
+    """
+    if not isinstance(image, str):
+        return "", ""
+    name_and_tag, _, digest = image.partition("@")
+    tag = name_and_tag.rpartition("/")[2].partition(":")[2]
+    return tag, digest
+
+
+def check_image_tag_pinning(pods: list[dict[str, Any]]) -> list[Result]:
+    """SEC-018: Flag containers whose image uses the latest tag or has no tag or digest."""
+    results: list[Result] = []
+    for pod in pods:
+        for resource_id, container, _ in _iter_pod_containers(pod):
+            tag, digest = _split_image_reference(container.get("image"))
+            if _IMAGE_DIGEST_RE.fullmatch(digest) or tag not in ("", "latest"):
+                results.append(
+                    Result(
+                        check_id="SEC-018",
+                        severity="MEDIUM",
+                        resource=resource_id,
+                        status="PASS",
+                        detail="Container image is pinned by digest or a non-latest tag.",
+                        category="security",
+                    )
+                )
+            else:
+                reason = (
+                    "Container image uses the mutable 'latest' tag."
+                    if tag
+                    else "Container image reference has no tag or digest."
+                )
+                results.append(
+                    Result(
+                        check_id="SEC-018",
+                        severity="MEDIUM",
+                        resource=resource_id,
+                        status="FAIL",
+                        detail=reason,
                         category="security",
                     )
                 )
@@ -565,6 +617,7 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_allow_privilege_escalation(snapshot.pods))
     results.extend(check_resource_limits(snapshot.pods))
     results.extend(check_default_service_account(snapshot.pods))
+    results.extend(check_image_tag_pinning(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
     return results

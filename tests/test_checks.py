@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 from eks_pulse.checks import (
+    CHECK_DESCRIPTIONS,
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
     check_default_service_account,
     check_host_namespaces,
+    check_image_tag_pinning,
     check_namespace_pod_security,
     check_privileged_containers,
     check_resource_limits,
     check_run_as_non_root,
     format_resource_id,
+    run_security_checks,
     sanitize_name,
     sanitize_text,
 )
+from eks_pulse.collect import ClusterSnapshot
 
 
 def _pod(
@@ -301,3 +305,78 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-018: Container image tag pinning ---
+
+
+def test_sec018_image_tag_pinning_both_outcomes() -> None:
+    pods = [
+        _pod(
+            "pinned",
+            spec={
+                "containers": [{"name": "app", "image": "example.invalid/app:1.4.2"}],
+                "initContainers": [{"name": "setup", "image": "example.invalid/init:1.0"}],
+            },
+        ),
+        _pod(
+            "floating",
+            spec={
+                "containers": [{"name": "app", "image": "example.invalid/app:latest"}],
+                "initContainers": [{"name": "setup", "image": "example.invalid/init"}],
+            },
+        ),
+    ]
+    results = check_image_tag_pinning(pods)
+    by_res = {r.resource: r for r in results}
+    assert by_res["prod/pinned/app"].status == "PASS"
+    assert by_res["prod/pinned/init:setup"].status == "PASS"
+    assert by_res["prod/floating/app"].status == "FAIL"
+    assert by_res["prod/floating/init:setup"].status == "FAIL"
+
+    failing = by_res["prod/floating/app"]
+    assert failing.check_id == "SEC-018"
+    assert failing.severity == "MEDIUM"
+    assert failing.category == "security"
+    assert "latest" in failing.detail
+    assert "no tag" in by_res["prod/floating/init:setup"].detail
+
+
+def test_sec018_image_tag_pinning_digest_port_and_malformed_references() -> None:
+    digest = "sha256:" + "ab" * 32
+    cases = {
+        f"example.invalid/app@{digest}": "PASS",
+        f"example.invalid/app:latest@{digest}": "PASS",
+        "registry.example.invalid:5000/team/app:2.0": "PASS",
+        f"registry.example.invalid:5000/team/app@{digest}": "PASS",
+        "registry.example.invalid:5000/team/app": "FAIL",
+        "registry.example.invalid:5000/team/app:latest": "FAIL",
+        "example.invalid/app@sha256:": "FAIL",
+        "example.invalid/app@latest": "FAIL",
+        "": "FAIL",
+    }
+    containers = [{"name": f"c{idx}", "image": image} for idx, image in enumerate(cases)]
+    containers.append({"name": "no-image"})
+
+    results = check_image_tag_pinning([_pod("edge", spec={"containers": containers})])
+
+    assert [r.status for r in results] == [*cases.values(), "FAIL"]
+
+
+def test_sec018_registered_in_catalogue_and_run_security_checks() -> None:
+    assert CHECK_DESCRIPTIONS["SEC-018"] == (
+        "security",
+        "MEDIUM",
+        "Container image uses latest or an untagged reference",
+    )
+
+    snapshot = ClusterSnapshot(
+        pods=[_pod("app", spec={"containers": [{"name": "app", "image": "nginx"}]})],
+        nodes=[],
+        namespaces=[],
+        cluster_role_bindings=[],
+    )
+    sec018 = [r for r in run_security_checks(snapshot) if r.check_id == "SEC-018"]
+    assert [(r.resource, r.status, r.severity) for r in sec018] == [
+        ("prod/app/app", "FAIL", "MEDIUM")
+    ]
