@@ -26,8 +26,23 @@ def test_collect_dir_loads_small_cluster_fixture() -> None:
     assert len(snapshot.nodes) == 2
     assert len(snapshot.namespaces) == 2
     assert len(snapshot.cluster_role_bindings) == 2
+    assert len(snapshot.cluster_roles) == 3
     assert snapshot.ec2_instances is not None
     assert len(snapshot.ec2_instances) == 2
+
+
+def test_live_commands_collect_clusterroles_with_readonly_get() -> None:
+    assert ("clusterroles.json", ("kubectl", "get", "clusterroles", "-o", "json")) in LIVE_COMMANDS
+
+
+def test_collect_dir_requires_clusterroles_manifest(tmp_path: Path) -> None:
+    empty_list = json.dumps({"apiVersion": "v1", "kind": "List", "items": []})
+    for filename, _ in LIVE_COMMANDS:
+        if filename != "clusterroles.json":
+            (tmp_path / filename).write_text(empty_list, encoding="utf-8")
+
+    with pytest.raises(FileNotFoundError, match="clusterroles.json"):
+        collect_dir(tmp_path)
 
 
 def test_collect_dir_errors_on_missing_dir_or_missing_manifest(tmp_path: Path) -> None:
