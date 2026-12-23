@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 from eks_pulse.checks import (
+    CHECK_DESCRIPTIONS,
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
     check_default_service_account,
+    check_ephemeral_containers,
     check_host_namespaces,
     check_namespace_pod_security,
     check_privileged_containers,
     check_resource_limits,
     check_run_as_non_root,
     format_resource_id,
+    run_security_checks,
     sanitize_name,
     sanitize_text,
 )
+from eks_pulse.collect import ClusterSnapshot
 
 
 def _pod(
@@ -301,3 +305,62 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-032: Ephemeral (debug) containers ---
+
+
+def test_sec032_ephemeral_containers_fail_skip_clean_and_malformed() -> None:
+    pods = [
+        _pod(
+            "debugged",
+            spec={"ephemeralContainers": [{"name": "debugger"}, {"name": "debugger-2"}]},
+        ),
+        _pod("sys-debug", "kube-system", spec={"ephemeralContainers": [{"name": "debugger"}]}),
+        _pod("clean"),
+        _pod("empty-list", spec={"ephemeralContainers": []}),
+        _pod("null-field", spec={"ephemeralContainers": None}),
+        _pod(
+            "malformed",
+            spec={"ephemeralContainers": ["not-a-container", 7, {"name": "debugger"}]},
+        ),
+        _pod("unreadable", spec={"ephemeralContainers": ["not-a-container", 7]}),
+        _pod("marked", spec={"ephemeralContainers": [{"name": "[red]debugger\n"}]}),
+    ]
+    results = check_ephemeral_containers(pods)
+    by_res = {r.resource: r for r in results}
+
+    assert by_res["prod/debugged"].check_id == "SEC-032"
+    assert by_res["prod/debugged"].category == "security"
+    assert by_res["prod/debugged"].severity == "MEDIUM"
+    assert by_res["prod/debugged"].status == "FAIL"
+    assert by_res["prod/debugged"].detail == (
+        "Pod has ephemeral container(s) attached: debugger, debugger-2."
+    )
+    assert "kube-system/sys-debug" not in by_res
+    assert by_res["prod/clean"].status == "PASS"
+    assert by_res["prod/empty-list"].status == "PASS"
+    assert by_res["prod/null-field"].status == "PASS"
+    assert by_res["prod/malformed"].status == "FAIL"
+    assert by_res["prod/malformed"].detail == ("Pod has ephemeral container(s) attached: debugger.")
+    assert by_res["prod/unreadable"].status == "FAIL"
+    assert by_res["prod/unreadable"].detail == (
+        "Pod has ephemeral container(s) attached: unreadable entries."
+    )
+    assert by_res["prod/marked"].detail == (
+        "Pod has ephemeral container(s) attached: red_debugger."
+    )
+
+
+def test_sec032_runs_as_part_of_security_checks() -> None:
+    pod = _pod("debugged", spec={"ephemeralContainers": [{"name": "debugger"}]})
+    snapshot = ClusterSnapshot(pods=[pod], nodes=[], namespaces=[], cluster_role_bindings=[])
+    sec032 = [r for r in run_security_checks(snapshot) if r.check_id == "SEC-032"]
+    assert [(r.resource, r.status, r.detail) for r in sec032] == [
+        ("prod/debugged", "FAIL", "Pod has ephemeral container(s) attached: debugger.")
+    ]
+    assert CHECK_DESCRIPTIONS["SEC-032"] == (
+        "security",
+        "MEDIUM",
+        "Pod has ephemeral (debug) containers attached",
+    )
