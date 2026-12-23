@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import pytest
+
 from eks_pulse.checks import (
+    CHECK_DESCRIPTIONS,
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
     check_default_service_account,
@@ -11,10 +14,13 @@ from eks_pulse.checks import (
     check_privileged_containers,
     check_resource_limits,
     check_run_as_non_root,
+    check_unsafe_sysctls,
     format_resource_id,
+    run_security_checks,
     sanitize_name,
     sanitize_text,
 )
+from eks_pulse.collect import ClusterSnapshot
 
 
 def _pod(
@@ -301,3 +307,155 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-024: Sysctls outside the kubelet safe set ---
+
+
+def _pod_with_sysctls(name: str, *sysctl_names: str) -> dict:
+    return _pod(
+        name,
+        spec={
+            "securityContext": {
+                "sysctls": [{"name": sysctl, "value": "1"} for sysctl in sysctl_names]
+            }
+        },
+    )
+
+
+def test_sec024_unsafe_sysctls_fail() -> None:
+    pods = [
+        _pod_with_sysctls("kernel-tuning", "kernel.msgmax"),
+        _pod_with_sysctls("net-tuning", "net.core.somaxconn", "net.ipv4.tcp_tw_reuse"),
+    ]
+    results = check_unsafe_sysctls(pods)
+    assert [(r.check_id, r.severity, r.category) for r in results] == [
+        ("SEC-024", "MEDIUM", "security")
+    ] * 2
+    by_res = {r.resource: r for r in results}
+    assert by_res["prod/kernel-tuning"].status == "FAIL"
+    assert "kernel.msgmax" in by_res["prod/kernel-tuning"].detail
+    assert by_res["prod/net-tuning"].status == "FAIL"
+    assert "net.core.somaxconn" in by_res["prod/net-tuning"].detail
+    assert "net.ipv4.tcp_tw_reuse" in by_res["prod/net-tuning"].detail
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "kernel.shm_rmid_forced",
+        "net.ipv4.ip_local_port_range",
+        "net.ipv4.tcp_syncookies",
+        "net.ipv4.ping_group_range",
+        "net.ipv4.ip_unprivileged_port_start",
+    ],
+)
+def test_sec024_safe_sysctls_pass(name: str) -> None:
+    results = check_unsafe_sysctls([_pod_with_sysctls("safe", name)])
+    assert [(r.resource, r.status) for r in results] == [("prod/safe", "PASS")]
+
+
+def test_sec024_absent_sysctls_pass() -> None:
+    pods = [
+        _pod("no-security-context", spec={"containers": [{"name": "app"}]}),
+        _pod("other-context", spec={"securityContext": {"runAsNonRoot": True}}),
+        _pod_with_sysctls("empty-sysctls"),
+    ]
+    results = check_unsafe_sysctls(pods)
+    assert [(r.resource, r.status) for r in results] == [
+        ("prod/no-security-context", "PASS"),
+        ("prod/other-context", "PASS"),
+        ("prod/empty-sysctls", "PASS"),
+    ]
+
+
+def test_sec024_mixed_sysctls_fail_naming_only_unsafe_ones() -> None:
+    pods = [
+        _pod_with_sysctls(
+            "mixed",
+            "net.ipv4.tcp_syncookies",
+            "kernel.shmmax",
+            "net.ipv4.ping_group_range",
+            "vm.swappiness",
+        ),
+        _pod_with_sysctls("all-safe", "kernel.shm_rmid_forced"),
+        _pod_with_sysctls("all-unsafe", "vm.swappiness"),
+    ]
+    results = check_unsafe_sysctls(pods)
+    by_res = {r.resource: r for r in results}
+    assert by_res["prod/mixed"].status == "FAIL"
+    assert by_res["prod/mixed"].detail == (
+        "Pod sets sysctl(s) outside the kubelet safe set: kernel.shmmax, vm.swappiness."
+    )
+    assert by_res["prod/all-safe"].status == "PASS"
+    assert by_res["prod/all-unsafe"].status == "FAIL"
+
+
+def test_sec024_ignores_container_level_sysctls() -> None:
+    unsafe = [{"name": "kernel.msgmax", "value": "65536"}]
+    pods = [
+        _pod(
+            "container-level",
+            spec={
+                "containers": [{"name": "app", "securityContext": {"sysctls": unsafe}}],
+                "initContainers": [{"name": "init", "securityContext": {"sysctls": unsafe}}],
+            },
+        ),
+    ]
+    results = check_unsafe_sysctls(pods)
+    assert [(r.resource, r.status) for r in results] == [("prod/container-level", "PASS")]
+
+
+def test_sec024_malformed_sysctl_entries_fail_closed() -> None:
+    pods = [
+        _pod(
+            "malformed",
+            spec={
+                "securityContext": {
+                    "sysctls": [
+                        {"value": "1"},
+                        "kernel.msgmax",
+                        {"name": 7, "value": "1"},
+                        {"name": ["kernel.msgmax"], "value": "1"},
+                    ]
+                }
+            },
+        ),
+    ]
+    results = check_unsafe_sysctls(pods)
+    assert [(r.resource, r.status) for r in results] == [("prod/malformed", "FAIL")]
+
+
+def test_sec024_sanitizes_untrusted_sysctl_names_in_detail() -> None:
+    pods = [
+        _pod(
+            "hostile",
+            spec={
+                "securityContext": {
+                    "sysctls": [
+                        {"name": "\x1b[31mevil\x1b[0m\n<script>", "value": "1"},
+                        {"name": "kernel.msgmax", "value": "65536"},
+                    ]
+                }
+            },
+        ),
+    ]
+    (result,) = check_unsafe_sysctls(pods)
+    assert result.status == "FAIL"
+    assert result.detail == (
+        "Pod sets sysctl(s) outside the kubelet safe set: evil_script, kernel.msgmax."
+    )
+
+
+def test_sec024_registered_and_run_by_run_security_checks() -> None:
+    snapshot = ClusterSnapshot(
+        pods=[_pod_with_sysctls("tuning", "kernel.msgmax")],
+        nodes=[],
+        namespaces=[],
+        cluster_role_bindings=[],
+    )
+    sec024 = [r for r in run_security_checks(snapshot) if r.check_id == "SEC-024"]
+    assert [(r.resource, r.severity, r.status) for r in sec024] == [
+        ("prod/tuning", "MEDIUM", "FAIL")
+    ]
+    assert CHECK_DESCRIPTIONS["SEC-024"][:2] == ("security", "MEDIUM")

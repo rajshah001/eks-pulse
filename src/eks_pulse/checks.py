@@ -22,6 +22,17 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _SYSTEM_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease"})
 _ENFORCE_LABEL = "pod-security.kubernetes.io/enforce"
 _VALID_SAFE_PSA_LEVELS = frozenset({"baseline", "restricted"})
+# Sysctls the kubelet treats as safe (Pod Security Standards, baseline: Sysctls).
+# Later additions (e.g. net.ipv4.ip_local_reserved_ports, v1.27+) are not included.
+_SAFE_SYSCTLS = frozenset(
+    {
+        "kernel.shm_rmid_forced",
+        "net.ipv4.ip_local_port_range",
+        "net.ipv4.tcp_syncookies",
+        "net.ipv4.ping_group_range",
+        "net.ipv4.ip_unprivileged_port_start",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -57,6 +68,7 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
     ),
+    "SEC-024": ("security", "MEDIUM", "Pod sets a sysctl outside the kubelet safe set"),
     "FIN-001": (
         "finops",
         "MEDIUM",
@@ -556,6 +568,38 @@ def check_cluster_admin_bindings(
     return results
 
 
+def check_unsafe_sysctls(pods: list[dict[str, Any]]) -> list[Result]:
+    """SEC-024: Flag pods setting sysctls outside the kubelet safe set."""
+    results: list[Result] = []
+    for pod in pods:
+        namespace, pod_name, spec = _pod_meta(pod)
+        resource_id = format_resource_id(namespace, pod_name)
+        pod_sc = _as_dict(spec.get("securityContext"))
+        names = [_as_dict(entry).get("name") for entry in _as_list(pod_sc.get("sysctls"))]
+        unsafe = [
+            sanitize_name(name, fallback="unknown")
+            for name in names
+            if not (isinstance(name, str) and name in _SAFE_SYSCTLS)
+        ]
+        if unsafe:
+            status: Status = "FAIL"
+            detail = f"Pod sets sysctl(s) outside the kubelet safe set: {', '.join(unsafe)}."
+        else:
+            status = "PASS"
+            detail = "Pod sets no sysctls outside the kubelet safe set."
+        results.append(
+            Result(
+                check_id="SEC-024",
+                severity="MEDIUM",
+                resource=resource_id,
+                status=status,
+                detail=detail,
+                category="security",
+            )
+        )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +611,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_unsafe_sysctls(snapshot.pods))
     return results
