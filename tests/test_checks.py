@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from eks_pulse.checks import (
+    CHECK_DESCRIPTIONS,
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
     check_default_service_account,
@@ -11,10 +12,13 @@ from eks_pulse.checks import (
     check_privileged_containers,
     check_resource_limits,
     check_run_as_non_root,
+    check_shared_process_namespace,
     format_resource_id,
+    run_security_checks,
     sanitize_name,
     sanitize_text,
 )
+from eks_pulse.collect import ClusterSnapshot
 
 
 def _pod(
@@ -301,3 +305,57 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-025: shareProcessNamespace ---
+
+
+def test_sec025_shared_process_namespace_both_outcomes() -> None:
+    pods = [
+        _pod("shared", spec={"shareProcessNamespace": True}),
+        _pod("explicit-false", spec={"shareProcessNamespace": False}),
+        _pod("absent"),
+        _pod("string-true", spec={"shareProcessNamespace": "true"}),
+        _pod("host-pid-only", spec={"hostPID": True}),
+        _pod(
+            "multi-container",
+            spec={
+                "shareProcessNamespace": True,
+                "containers": [{"name": "app"}, {"name": "sidecar"}],
+                "initContainers": [{"name": "setup"}],
+            },
+        ),
+    ]
+    results = check_shared_process_namespace(pods)
+    by_res = {r.resource: r for r in results}
+
+    assert len(results) == len(pods)
+    assert {r.check_id for r in results} == {"SEC-025"}
+    assert {(r.severity, r.category) for r in results} == {("HIGH", "security")}
+    assert {r.status for r in results} == {"PASS", "FAIL"}
+
+    assert by_res["prod/shared"].status == "FAIL"
+    assert "shareProcessNamespace" in by_res["prod/shared"].detail
+    assert by_res["prod/multi-container"].status == "FAIL"
+    assert by_res["prod/explicit-false"].status == "PASS"
+    assert by_res["prod/absent"].status == "PASS"
+    assert by_res["prod/string-true"].status == "PASS"
+    assert by_res["prod/host-pid-only"].status == "PASS"
+
+
+def test_sec025_registered_in_run_security_checks() -> None:
+    snapshot = ClusterSnapshot(
+        pods=[
+            _pod("shared", spec={"shareProcessNamespace": True}),
+            _pod("isolated", spec={"shareProcessNamespace": False}),
+        ],
+        nodes=[],
+        namespaces=[],
+        cluster_role_bindings=[],
+    )
+    sec025 = [r for r in run_security_checks(snapshot) if r.check_id == "SEC-025"]
+    assert [(r.resource, r.status) for r in sec025] == [
+        ("prod/shared", "FAIL"),
+        ("prod/isolated", "PASS"),
+    ]
+    assert CHECK_DESCRIPTIONS["SEC-025"][:2] == ("security", "HIGH")

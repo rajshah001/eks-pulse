@@ -162,6 +162,20 @@ def test_cli_json_and_table_formats() -> None:
     assert "Node Inventory" in table_res.stdout
 
 
+def test_cli_json_reports_sec025_for_every_pod() -> None:
+    res = runner.invoke(
+        app,
+        ["scan", "--input-dir", str(FIXTURE_DIR), "--format", "json", "--min-score", "0"],
+    )
+    assert res.exit_code == 0
+    sec025 = {
+        row["resource"]: row["status"]
+        for row in json.loads(res.stdout)["results"]
+        if row["check_id"] == "SEC-025"
+    }
+    assert sec025 == {"payments/api-server-clean": "PASS", "legacy/debug-agent-fail": "PASS"}
+
+
 def test_end_to_end_html_contains_overall_score_and_all_fail_resources(tmp_path: Path) -> None:
     snapshot = collect_dir(FIXTURE_DIR)
     expected_results = [

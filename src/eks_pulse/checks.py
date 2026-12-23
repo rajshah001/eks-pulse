@@ -57,6 +57,7 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
     ),
+    "SEC-025": ("security", "HIGH", "Pod enables shareProcessNamespace"),
     "FIN-001": (
         "finops",
         "MEDIUM",
@@ -556,6 +557,37 @@ def check_cluster_admin_bindings(
     return results
 
 
+def check_shared_process_namespace(pods: list[dict[str, Any]]) -> list[Result]:
+    """SEC-025: Flag pods setting shareProcessNamespace to true."""
+    results: list[Result] = []
+    for pod in pods:
+        namespace, pod_name, spec = _pod_meta(pod)
+        resource_id = format_resource_id(namespace, pod_name)
+        if spec.get("shareProcessNamespace") is True:
+            results.append(
+                Result(
+                    check_id="SEC-025",
+                    severity="HIGH",
+                    resource=resource_id,
+                    status="FAIL",
+                    detail="Pod sets shareProcessNamespace=true (shared PID namespace).",
+                    category="security",
+                )
+            )
+        else:
+            results.append(
+                Result(
+                    check_id="SEC-025",
+                    severity="HIGH",
+                    resource=resource_id,
+                    status="PASS",
+                    detail="Pod does not set shareProcessNamespace=true.",
+                    category="security",
+                )
+            )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +599,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_shared_process_namespace(snapshot.pods))
     return results
