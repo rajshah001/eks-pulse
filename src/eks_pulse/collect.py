@@ -23,22 +23,25 @@ LIVE_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "clusterrolebindings.json",
         ("kubectl", "get", "clusterrolebindings", "-o", "json"),
     ),
+    ("services.json", ("kubectl", "get", "services", "-A", "-o", "json")),
 )
 
 EC2_FILENAME = "ec2_instances.json"
+SERVICES_FILENAME = "services.json"
 
 _VALID_CONTEXT_RE = re.compile(r"^[A-Za-z0-9._:/@-]+$")
 
 
 @dataclass(frozen=True)
 class ClusterSnapshot:
-    """Parsed Kubernetes manifests and optional EC2 instance inventory."""
+    """Parsed Kubernetes manifests plus optional Services and EC2 instance inventory."""
 
     pods: list[dict[str, Any]]
     nodes: list[dict[str, Any]]
     namespaces: list[dict[str, Any]]
     cluster_role_bindings: list[dict[str, Any]]
     ec2_instances: list[dict[str, Any]] | None = None
+    services: list[dict[str, Any]] | None = None
 
 
 def _parse_k8s_list(data: Any, source: Path) -> list[dict[str, Any]]:
@@ -111,7 +114,7 @@ def _load_json_file(file_path: Path) -> Any:
 
 
 def collect_dir(path: str | Path) -> ClusterSnapshot:
-    """Load saved Kubernetes manifests (and optional EC2 JSON) from a directory."""
+    """Load saved Kubernetes manifests and optional Services/EC2 JSON from a directory."""
     directory = Path(path)
     if not directory.exists():
         raise FileNotFoundError(f"Input directory does not exist: {directory}")
@@ -120,6 +123,9 @@ def collect_dir(path: str | Path) -> ClusterSnapshot:
 
     manifests: dict[str, list[dict[str, Any]]] = {}
     for filename, _ in LIVE_COMMANDS:
+        # Optional offline: snapshot dirs collected before Services support lack it.
+        if filename == SERVICES_FILENAME:
+            continue
         file_path = directory / filename
         if not file_path.is_file():
             raise FileNotFoundError(f"Missing required manifest file: {file_path}")
@@ -132,12 +138,19 @@ def collect_dir(path: str | Path) -> ClusterSnapshot:
         ec2_data = _load_json_file(ec2_path)
         ec2_instances = _parse_ec2_instances(ec2_data, ec2_path)
 
+    services_path = directory / SERVICES_FILENAME
+    services: list[dict[str, Any]] | None = None
+    if services_path.is_file():
+        services_data = _load_json_file(services_path)
+        services = _parse_k8s_list(services_data, services_path)
+
     return ClusterSnapshot(
         pods=manifests["pods.json"],
         nodes=manifests["nodes.json"],
         namespaces=manifests["namespaces.json"],
         cluster_role_bindings=manifests["clusterrolebindings.json"],
         ec2_instances=ec2_instances,
+        services=services,
     )
 
 
