@@ -78,6 +78,116 @@
       "status": {
         "phase": "Running"
       }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "name": "csi-plugin-bidirectional-fail",
+        "namespace": "legacy"
+      },
+      "spec": {
+        "nodeName": "ip-10-0-1-10.ec2.internal",
+        "serviceAccountName": "csi-plugin-sa",
+        "automountServiceAccountToken": false,
+        "hostNetwork": false,
+        "hostPID": false,
+        "hostIPC": false,
+        "securityContext": {
+          "runAsNonRoot": true,
+          "runAsUser": 1000
+        },
+        "volumes": [
+          {
+            "name": "kubelet-dir",
+            "hostPath": {
+              "path": "/var/lib/kubelet/pods",
+              "type": "Directory"
+            }
+          },
+          {
+            "name": "socket-dir",
+            "hostPath": {
+              "path": "/var/lib/kubelet/plugins/csi-plugin.example.invalid",
+              "type": "DirectoryOrCreate"
+            }
+          },
+          {
+            "name": "registration-dir",
+            "hostPath": {
+              "path": "/var/lib/kubelet/plugins_registry",
+              "type": "Directory"
+            }
+          }
+        ],
+        "containers": [
+          {
+            "name": "registrar",
+            "image": "example.invalid/csi-node-driver-registrar:2.0.0",
+            "securityContext": {
+              "privileged": false,
+              "allowPrivilegeEscalation": false,
+              "runAsNonRoot": true,
+              "runAsUser": 1000
+            },
+            "resources": {
+              "requests": {
+                "cpu": "50m",
+                "memory": "64Mi"
+              },
+              "limits": {
+                "cpu": "100m",
+                "memory": "128Mi"
+              }
+            },
+            "volumeMounts": [
+              {
+                "name": "socket-dir",
+                "mountPath": "/csi"
+              },
+              {
+                "name": "registration-dir",
+                "mountPath": "/registration",
+                "mountPropagation": "HostToContainer"
+              }
+            ]
+          },
+          {
+            "name": "plugin",
+            "image": "example.invalid/csi-node-plugin:1.0.0",
+            "securityContext": {
+              "privileged": false,
+              "allowPrivilegeEscalation": false,
+              "runAsNonRoot": true,
+              "runAsUser": 1000
+            },
+            "resources": {
+              "requests": {
+                "cpu": "100m",
+                "memory": "128Mi"
+              },
+              "limits": {
+                "cpu": "200m",
+                "memory": "256Mi"
+              }
+            },
+            "volumeMounts": [
+              {
+                "name": "socket-dir",
+                "mountPath": "/csi"
+              },
+              {
+                "name": "kubelet-dir",
+                "mountPath": "/var/lib/kubelet/pods",
+                "mountPropagation": "Bidirectional"
+              }
+            ]
+          }
+        ]
+      },
+      "status": {
+        "phase": "Running"
+      }
     }
   ]
 }

@@ -22,7 +22,7 @@ runner = CliRunner()
 
 def test_collect_dir_loads_small_cluster_fixture() -> None:
     snapshot = collect_dir(FIXTURE_DIR)
-    assert len(snapshot.pods) == 2
+    assert len(snapshot.pods) == 3
     assert len(snapshot.nodes) == 2
     assert len(snapshot.namespaces) == 2
     assert len(snapshot.cluster_role_bindings) == 2
@@ -160,6 +160,20 @@ def test_cli_json_and_table_formats() -> None:
     assert table_res.stdout.count("eks-pulse Overall Score:") == 1
     assert "Category Summary" in table_res.stdout
     assert "Node Inventory" in table_res.stdout
+
+
+def test_sec040_runs_over_fixture_and_fails_only_the_bidirectional_hostpath_mount() -> None:
+    snapshot = collect_dir(FIXTURE_DIR)
+    sec040 = {r.resource: r for r in run_security_checks(snapshot) if r.check_id == "SEC-040"}
+
+    assert {name: r.status for name, r in sec040.items()} == {
+        "payments/api-server-clean": "PASS",
+        "legacy/debug-agent-fail": "PASS",
+        "legacy/csi-plugin-bidirectional-fail": "FAIL",
+    }
+    assert sec040["legacy/csi-plugin-bidirectional-fail"].detail == (
+        "Pod mounts hostPath volume(s) with mountPropagation: Bidirectional: plugin/kubelet-dir."
+    )
 
 
 def test_end_to_end_html_contains_overall_score_and_all_fail_resources(tmp_path: Path) -> None:
