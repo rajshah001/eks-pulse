@@ -57,6 +57,11 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
     ),
+    "SEC-021": (
+        "security",
+        "HIGH",
+        "Pod or container sets securityContext.windowsOptions.hostProcess to true",
+    ),
     "FIN-001": (
         "finops",
         "MEDIUM",
@@ -216,6 +221,45 @@ def check_host_namespaces(pods: list[dict[str, Any]]) -> list[Result]:
                     category="security",
                 )
             )
+    return results
+
+
+def _sets_host_process(security_context: Any) -> bool:
+    windows_options = _as_dict(_as_dict(security_context).get("windowsOptions"))
+    return windows_options.get("hostProcess") is True
+
+
+def check_host_process(pods: list[dict[str, Any]]) -> list[Result]:
+    """SEC-021: Flag pods setting securityContext.windowsOptions.hostProcess to true."""
+    results: list[Result] = []
+    for pod in pods:
+        namespace, pod_name, spec = _pod_meta(pod)
+        resource_id = format_resource_id(namespace, pod_name)
+        setters = ["pod"] if _sets_host_process(spec.get("securityContext")) else []
+        setters += [
+            container_id.rsplit("/", 1)[-1]
+            for container_id, container, _ in _iter_pod_containers(pod)
+            if _sets_host_process(container.get("securityContext"))
+        ]
+        if setters:
+            status: Status = "FAIL"
+            detail = (
+                f"Pod sets hostProcess=true in securityContext.windowsOptions "
+                f"({', '.join(setters)})."
+            )
+        else:
+            status = "PASS"
+            detail = "Pod does not set hostProcess=true in securityContext.windowsOptions."
+        results.append(
+            Result(
+                check_id="SEC-021",
+                severity="HIGH",
+                resource=resource_id,
+                status=status,
+                detail=detail,
+                category="security",
+            )
+        )
     return results
 
 
@@ -561,6 +605,7 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results: list[Result] = []
     results.extend(check_privileged_containers(snapshot.pods))
     results.extend(check_host_namespaces(snapshot.pods))
+    results.extend(check_host_process(snapshot.pods))
     results.extend(check_run_as_non_root(snapshot.pods))
     results.extend(check_allow_privilege_escalation(snapshot.pods))
     results.extend(check_resource_limits(snapshot.pods))
