@@ -22,6 +22,12 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _SYSTEM_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease"})
 _ENFORCE_LABEL = "pod-security.kubernetes.io/enforce"
 _VALID_SAFE_PSA_LEVELS = frozenset({"baseline", "restricted"})
+_BROAD_SUBJECT_NAMES = frozenset(
+    {"system:authenticated", "system:unauthenticated", "system:anonymous"}
+)
+_EKS_DEFAULT_BROAD_ROLES = frozenset(
+    {"system:basic-user", "system:discovery", "system:public-info-viewer"}
+)
 
 
 @dataclass(frozen=True)
@@ -56,6 +62,12 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "security",
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
+    ),
+    "SEC-022": (
+        "security",
+        "HIGH",
+        "ClusterRoleBinding grants a non-default role to system:authenticated, "
+        "system:unauthenticated, or system:anonymous",
     ),
     "FIN-001": (
         "finops",
@@ -476,6 +488,12 @@ def _is_system_subject(subject: dict[str, Any]) -> bool:
     return False
 
 
+def _is_broad_subject(subject: dict[str, Any]) -> bool:
+    kind = subject.get("kind")
+    name = subject.get("name")
+    return kind in ("User", "Group") and isinstance(name, str) and name in _BROAD_SUBJECT_NAMES
+
+
 def _format_subject(subject: dict[str, Any]) -> str:
     kind = sanitize_name(subject.get("kind"), fallback="Subject")
     name = sanitize_name(subject.get("name"), fallback="unknown")
@@ -556,6 +574,57 @@ def check_cluster_admin_bindings(
     return results
 
 
+def check_broad_subject_bindings(
+    cluster_role_bindings: list[dict[str, Any]],
+) -> list[Result]:
+    """SEC-022: Flag ClusterRoleBindings granting non-default roles to broad subjects.
+
+    Only bindings that name a broad subject produce a result.
+    """
+    results: list[Result] = []
+    for binding in cluster_role_bindings:
+        subjects = [s for s in _as_list(binding.get("subjects")) if isinstance(s, dict)]
+        broad_subjects = [s for s in subjects if _is_broad_subject(s)]
+        if not broad_subjects:
+            continue
+
+        meta = _as_dict(binding.get("metadata"))
+        binding_name = sanitize_name(meta.get("name"), fallback="unknown-binding")
+        resource_id = format_resource_id("clusterrolebinding", binding_name)
+        role_ref = _as_dict(binding.get("roleRef"))
+        role_name = role_ref.get("name") if isinstance(role_ref.get("name"), str) else ""
+        subject_list = ", ".join(_format_subject(s) for s in broad_subjects)
+
+        status: Status = "PASS"
+        severity: Severity = "HIGH"
+        if not role_name:
+            detail = (
+                f"ClusterRoleBinding names broad subject(s): {subject_list} "
+                "but has no roleRef.name."
+            )
+        elif role_name in _EKS_DEFAULT_BROAD_ROLES:
+            detail = (
+                f"ClusterRoleBinding grants EKS default role '{role_name}' to broad "
+                f"subject(s): {subject_list}."
+            )
+        else:
+            status = "FAIL"
+            severity = "CRITICAL" if role_name == "cluster-admin" else "HIGH"
+            safe_role = sanitize_name(role_name, fallback="unknown-role")
+            detail = f"ClusterRoleBinding grants '{safe_role}' to broad subject(s): {subject_list}."
+        results.append(
+            Result(
+                check_id="SEC-022",
+                severity=severity,
+                resource=resource_id,
+                status=status,
+                detail=detail,
+                category="security",
+            )
+        )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +636,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_broad_subject_bindings(snapshot.cluster_role_bindings))
     return results
