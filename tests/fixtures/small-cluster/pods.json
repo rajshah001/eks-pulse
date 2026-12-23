@@ -62,7 +62,7 @@
         "containers": [
           {
             "name": "agent",
-            "image": "example.invalid/debug-agent:0.1.0",
+            "image": "example.invalid/debug-agent:latest",
             "securityContext": {
               "privileged": true
             },
