@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from eks_pulse.checks import (
+    CHECK_DESCRIPTIONS,
     check_allow_privilege_escalation,
+    check_bidirectional_hostpath_mounts,
     check_cluster_admin_bindings,
     check_default_service_account,
     check_host_namespaces,
@@ -301,3 +303,172 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-040: Bidirectional hostPath mount propagation ---
+
+
+def _mount(name: str, propagation: str | None = None) -> dict:
+    mount: dict = {"name": name, "mountPath": f"/mnt/{name}"}
+    if propagation is not None:
+        mount["mountPropagation"] = propagation
+    return mount
+
+
+def test_sec040_bidirectional_hostpath_mounts_fail_for_containers_and_init_containers() -> None:
+    hostpath = [{"name": "run", "hostPath": {"path": "/run"}}]
+    pods = [
+        _pod(
+            "container-only",
+            spec={
+                "volumes": hostpath,
+                "containers": [{"name": "app", "volumeMounts": [_mount("run", "Bidirectional")]}],
+            },
+        ),
+        _pod(
+            "init-only",
+            spec={
+                "volumes": hostpath,
+                "containers": [{"name": "app", "volumeMounts": [_mount("run", "HostToContainer")]}],
+                "initContainers": [
+                    {"name": "setup", "volumeMounts": [_mount("run", "Bidirectional")]}
+                ],
+            },
+        ),
+        _pod(
+            "multi",
+            spec={
+                "volumes": hostpath + [{"name": "lib", "hostPath": {"path": "/var/lib"}}],
+                "containers": [
+                    {"name": "a", "volumeMounts": [_mount("run", "Bidirectional")]},
+                    {"name": "b", "volumeMounts": [_mount("lib", "Bidirectional")]},
+                ],
+                "initContainers": [
+                    {"name": "setup", "volumeMounts": [_mount("run", "Bidirectional")]}
+                ],
+            },
+        ),
+    ]
+    results = check_bidirectional_hostpath_mounts(pods)
+    by_res = {r.resource: r for r in results}
+
+    assert [r.check_id for r in results] == ["SEC-040"] * 3
+    assert by_res["prod/container-only"].status == "FAIL"
+    assert by_res["prod/container-only"].severity == "MEDIUM"
+    assert by_res["prod/container-only"].category == "security"
+    assert by_res["prod/init-only"].status == "FAIL"
+    assert by_res["prod/multi"].status == "FAIL"
+
+    prefix = "Pod mounts hostPath volume(s) with mountPropagation: Bidirectional: "
+    assert by_res["prod/container-only"].detail == f"{prefix}app/run."
+    assert by_res["prod/init-only"].detail == f"{prefix}init:setup/run."
+    assert by_res["prod/multi"].detail == f"{prefix}a/run, b/lib, init:setup/run."
+
+
+def test_sec040_hosttocontainer_none_and_clean_mounts_pass() -> None:
+    hostpath = [{"name": "run", "hostPath": {"path": "/run"}}]
+    pods = [
+        _pod(
+            "hosttocontainer-only",
+            spec={
+                "volumes": hostpath,
+                "containers": [{"name": "app", "volumeMounts": [_mount("run", "HostToContainer")]}],
+                "initContainers": [
+                    {"name": "setup", "volumeMounts": [_mount("run", "HostToContainer")]}
+                ],
+            },
+        ),
+        _pod(
+            "none-and-omitted",
+            spec={
+                "volumes": hostpath,
+                "containers": [
+                    {"name": "explicit", "volumeMounts": [_mount("run", "None")]},
+                    {"name": "omitted", "volumeMounts": [_mount("run")]},
+                ],
+            },
+        ),
+        _pod(
+            "bidirectional-non-hostpath",
+            spec={
+                "volumes": hostpath + [{"name": "scratch", "emptyDir": {}}],
+                "containers": [
+                    {"name": "app", "volumeMounts": [_mount("scratch", "Bidirectional")]}
+                ],
+            },
+        ),
+        _pod(
+            "bidirectional-unknown-volume",
+            spec={
+                "volumes": hostpath,
+                "containers": [
+                    {"name": "app", "volumeMounts": [_mount("missing", "Bidirectional")]}
+                ],
+            },
+        ),
+        _pod("no-mounts", spec={"containers": [{"name": "app"}]}),
+    ]
+    results = check_bidirectional_hostpath_mounts(pods)
+
+    assert [r.resource for r in results] == [
+        "prod/hosttocontainer-only",
+        "prod/none-and-omitted",
+        "prod/bidirectional-non-hostpath",
+        "prod/bidirectional-unknown-volume",
+        "prod/no-mounts",
+    ]
+    assert {r.status for r in results} == {"PASS"}
+    assert results[0].detail == (
+        "Pod does not mount any hostPath volume with mountPropagation: Bidirectional."
+    )
+
+
+def test_sec040_tolerates_malformed_shapes_and_sanitizes_untrusted_names() -> None:
+    pods = [
+        _pod(
+            "malformed",
+            spec={
+                "volumes": [
+                    "run",
+                    {"hostPath": {}},
+                    {"name": ["run"], "hostPath": {}},
+                    {"name": "lib", "hostPath": {}},
+                ],
+                "containers": [
+                    "app",
+                    {
+                        "name": "a",
+                        "volumeMounts": [
+                            "lib",
+                            {"name": ["lib"], "mountPropagation": "Bidirectional"},
+                            {"mountPropagation": "Bidirectional"},
+                        ],
+                    },
+                    {"name": "b", "volumeMounts": {"name": "lib"}},
+                    {
+                        "name": "c\n",
+                        "volumeMounts": [{"name": "lib", "mountPropagation": "Bidirectional"}],
+                    },
+                ],
+                "initContainers": None,
+            },
+        ),
+        _pod("non-list", spec={"volumes": {"name": "run"}, "containers": {"name": "app"}}),
+    ]
+    results = check_bidirectional_hostpath_mounts(pods)
+
+    assert [(r.resource, r.status) for r in results] == [
+        ("prod/malformed", "FAIL"),
+        ("prod/non-list", "PASS"),
+    ]
+    assert results[0].detail == (
+        "Pod mounts hostPath volume(s) with mountPropagation: Bidirectional: c/lib."
+    )
+
+
+def test_sec040_registered_in_check_catalogue() -> None:
+    assert CHECK_DESCRIPTIONS["SEC-040"] == (
+        "security",
+        "MEDIUM",
+        "Pod mounts a hostPath volume with mountPropagation: Bidirectional",
+    )

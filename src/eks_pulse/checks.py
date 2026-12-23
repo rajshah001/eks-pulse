@@ -39,6 +39,11 @@ class Result:
 CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
     "SEC-001": ("security", "CRITICAL", "Privileged container detected"),
     "SEC-002": ("security", "HIGH", "Pod enables hostNetwork, hostPID, or hostIPC"),
+    "SEC-040": (
+        "security",
+        "MEDIUM",
+        "Pod mounts a hostPath volume with mountPropagation: Bidirectional",
+    ),
     "SEC-003": ("security", "HIGH", "Container missing runAsNonRoot or non-zero runAsUser"),
     "SEC-004": ("security", "HIGH", "Container missing allowPrivilegeEscalation: false"),
     "SEC-005": ("security", "MEDIUM", "Container missing resources.limits"),
@@ -216,6 +221,56 @@ def check_host_namespaces(pods: list[dict[str, Any]]) -> list[Result]:
                     category="security",
                 )
             )
+    return results
+
+
+def check_bidirectional_hostpath_mounts(pods: list[dict[str, Any]]) -> list[Result]:
+    """SEC-040: Flag pods that mount hostPath volumes with mountPropagation: Bidirectional."""
+    results: list[Result] = []
+    for pod in pods:
+        namespace, pod_name, spec = _pod_meta(pod)
+        resource_id = format_resource_id(namespace, pod_name)
+        hostpath_volumes = {
+            vol["name"]
+            for vol in _as_list(spec.get("volumes"))
+            if isinstance(vol, dict) and isinstance(vol.get("name"), str) and "hostPath" in vol
+        }
+
+        offenders: list[str] = []
+        for field, prefix in (("containers", ""), ("initContainers", "init:")):
+            for idx, container in enumerate(_as_list(spec.get(field))):
+                if not isinstance(container, dict):
+                    continue
+                ctr_label = sanitize_name(container.get("name"), fallback=f"container-{idx}")
+                for mount in _as_list(container.get("volumeMounts")):
+                    if not isinstance(mount, dict):
+                        continue
+                    volume_name = mount.get("name")
+                    if (
+                        isinstance(volume_name, str)
+                        and volume_name in hostpath_volumes
+                        and mount.get("mountPropagation") == "Bidirectional"
+                    ):
+                        vol_label = sanitize_name(volume_name, fallback="volume")
+                        offenders.append(f"{prefix}{ctr_label}/{vol_label}")
+
+        if offenders:
+            detail = (
+                "Pod mounts hostPath volume(s) with mountPropagation: Bidirectional: "
+                f"{', '.join(offenders)}."
+            )
+        else:
+            detail = "Pod does not mount any hostPath volume with mountPropagation: Bidirectional."
+        results.append(
+            Result(
+                check_id="SEC-040",
+                severity="MEDIUM",
+                resource=resource_id,
+                status="FAIL" if offenders else "PASS",
+                detail=detail,
+                category="security",
+            )
+        )
     return results
 
 
@@ -561,6 +616,7 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results: list[Result] = []
     results.extend(check_privileged_containers(snapshot.pods))
     results.extend(check_host_namespaces(snapshot.pods))
+    results.extend(check_bidirectional_hostpath_mounts(snapshot.pods))
     results.extend(check_run_as_non_root(snapshot.pods))
     results.extend(check_allow_privilege_escalation(snapshot.pods))
     results.extend(check_resource_limits(snapshot.pods))
