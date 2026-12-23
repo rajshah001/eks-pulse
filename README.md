@@ -121,7 +121,7 @@ Exact commands executed by `collect_live()` (each saved as raw JSON):
 5. `kubectl get jobs.batch -A -o json` -> `jobs.json`
 6. `kubectl get cronjobs.batch -A -o json` -> `cronjobs.json`
 
-Commands 5 and 6 are optional. When `kubectl` cannot list `jobs.batch` or `cronjobs.batch` (for example RBAC forbids it or the API is not served), `collect_live()` skips that command and leaves its file out instead of failing the scan.
+Commands 5 and 6 are optional. When `kubectl` cannot list `jobs.batch` or `cronjobs.batch` (for example RBAC forbids it or the API is not served), `collect_live()` skips that command and leaves its file out instead of failing the scan. Any `jobs.json` or `cronjobs.json` left in the output directory from an earlier run is removed first, so a skipped command never falls back to a stale manifest.
 
 To include EC2 Spot share scoring in an offline snapshot directory, save AWS EC2 inventory alongside those files as `ec2_instances.json`:
 

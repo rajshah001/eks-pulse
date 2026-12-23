@@ -170,6 +170,28 @@ def test_collect_live_skips_optional_manifest_when_kubectl_fails(
     assert (tmp_path / f"{kept}.json").is_file()
 
 
+def test_collect_live_removes_stale_optional_manifests_when_kubectl_fails(
+    tmp_path: Path,
+) -> None:
+    # Left by an earlier run: each holds a workload SEC-039 would report if loaded.
+    for filename, kind in (("jobs.json", "Job"), ("cronjobs.json", "CronJob")):
+        stale = {"items": [{"kind": kind, "metadata": {"name": "no-ttl", "namespace": "legacy"}}]}
+        (tmp_path / filename).write_text(json.dumps(stale), encoding="utf-8")
+
+    def fake_run(argv: list[str], **_kwargs: object) -> MagicMock:
+        if "jobs.batch" in argv or "cronjobs.batch" in argv:
+            raise subprocess.CalledProcessError(1, argv, stderr="Error from server (Forbidden)")
+        return _completed()
+
+    with patch("eks_pulse.collect.subprocess.run", side_effect=fake_run):
+        snapshot = collect_live(tmp_path)
+
+    assert snapshot.jobs is None
+    assert snapshot.cronjobs is None
+    assert not (tmp_path / "jobs.json").exists()
+    assert not (tmp_path / "cronjobs.json").exists()
+
+
 def test_collect_live_still_fails_when_a_required_command_fails(tmp_path: Path) -> None:
     def fake_run(argv: list[str], **_kwargs: object) -> MagicMock:
         raise subprocess.CalledProcessError(

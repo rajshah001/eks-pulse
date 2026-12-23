@@ -219,6 +219,8 @@ def collect_live(
 
     Never creates, patches, applies, or deletes any Kubernetes resource. The
     optional commands in ``OPTIONAL_LIVE_COMMANDS`` are skipped when they fail.
+    Their output files are deleted first, so a skipped command never falls back
+    to a manifest an earlier run left in ``output_dir``.
     """
     if context is not None:
         _validate_context(context)
@@ -231,6 +233,7 @@ def collect_live(
         (destination / filename).write_text(output, encoding="utf-8")
 
     for filename, base_argv in OPTIONAL_LIVE_COMMANDS:
+        (destination / filename).unlink(missing_ok=True)
         try:
             output = _run_kubectl(base_argv, context, timeout)
         except (RuntimeError, ValueError):
