@@ -26,19 +26,34 @@ LIVE_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 EC2_FILENAME = "ec2_instances.json"
+JOBS_FILENAME = "jobs.json"
+CRONJOBS_FILENAME = "cronjobs.json"
+
+# Read-only kubectl commands collect_live() skips, leaving the file unwritten,
+# when kubectl fails to list the resource (for example a forbidden or missing API).
+OPTIONAL_LIVE_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (JOBS_FILENAME, ("kubectl", "get", "jobs.batch", "-A", "-o", "json")),
+    (CRONJOBS_FILENAME, ("kubectl", "get", "cronjobs.batch", "-A", "-o", "json")),
+)
 
 _VALID_CONTEXT_RE = re.compile(r"^[A-Za-z0-9._:/@-]+$")
 
 
 @dataclass(frozen=True)
 class ClusterSnapshot:
-    """Parsed Kubernetes manifests and optional EC2 instance inventory."""
+    """Parsed Kubernetes manifests and optional EC2 instance inventory.
+
+    ``jobs`` and ``cronjobs`` are ``None`` when their optional manifests were not
+    collected, and ``[]`` when they were collected but contain no items.
+    """
 
     pods: list[dict[str, Any]]
     nodes: list[dict[str, Any]]
     namespaces: list[dict[str, Any]]
     cluster_role_bindings: list[dict[str, Any]]
     ec2_instances: list[dict[str, Any]] | None = None
+    jobs: list[dict[str, Any]] | None = None
+    cronjobs: list[dict[str, Any]] | None = None
 
 
 def _parse_k8s_list(data: Any, source: Path) -> list[dict[str, Any]]:
@@ -110,6 +125,14 @@ def _load_json_file(file_path: Path) -> Any:
         raise ValueError(f"Invalid JSON in {file_path}: {exc}") from exc
 
 
+def _load_optional_k8s_list(directory: Path, filename: str) -> list[dict[str, Any]] | None:
+    """Parse an optional Kubernetes list manifest, or return None when it is absent."""
+    file_path = directory / filename
+    if not file_path.is_file():
+        return None
+    return _parse_k8s_list(_load_json_file(file_path), file_path)
+
+
 def collect_dir(path: str | Path) -> ClusterSnapshot:
     """Load saved Kubernetes manifests (and optional EC2 JSON) from a directory."""
     directory = Path(path)
@@ -138,6 +161,8 @@ def collect_dir(path: str | Path) -> ClusterSnapshot:
         namespaces=manifests["namespaces.json"],
         cluster_role_bindings=manifests["clusterrolebindings.json"],
         ec2_instances=ec2_instances,
+        jobs=_load_optional_k8s_list(directory, JOBS_FILENAME),
+        cronjobs=_load_optional_k8s_list(directory, CRONJOBS_FILENAME),
     )
 
 
@@ -151,6 +176,39 @@ def _validate_context(context: str) -> str:
     return context
 
 
+def _run_kubectl(base_argv: tuple[str, ...], context: str | None, timeout: int) -> str:
+    """Run one read-only kubectl command and return its validated JSON stdout."""
+    argv = list(base_argv)
+    if context is not None:
+        argv.extend(["--context", context])
+
+    try:
+        completed = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            check=True,
+            shell=False,
+            timeout=timeout,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError("kubectl executable not found on PATH") from exc
+    except subprocess.CalledProcessError as exc:
+        stderr = (exc.stderr or "").strip()
+        raise RuntimeError(
+            f"Command {' '.join(argv)} failed (exit {exc.returncode}): {stderr}"
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"Command {' '.join(argv)} timed out after {timeout}s") from exc
+
+    try:
+        json.loads(completed.stdout)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Command {' '.join(argv)} did not return valid JSON: {exc}") from exc
+
+    return completed.stdout
+
+
 def collect_live(
     output_dir: str | Path,
     *,
@@ -159,7 +217,10 @@ def collect_live(
 ) -> ClusterSnapshot:
     """Run read-only kubectl get commands, save raw JSON files, and load the snapshot.
 
-    Never creates, patches, applies, or deletes any Kubernetes resource.
+    Never creates, patches, applies, or deletes any Kubernetes resource. The
+    optional commands in ``OPTIONAL_LIVE_COMMANDS`` are skipped when they fail.
+    Their output files are deleted first, so a skipped command never falls back
+    to a manifest an earlier run left in ``output_dir``.
     """
     if context is not None:
         _validate_context(context)
@@ -168,34 +229,15 @@ def collect_live(
     destination.mkdir(parents=True, exist_ok=True)
 
     for filename, base_argv in LIVE_COMMANDS:
-        argv = list(base_argv)
-        if context is not None:
-            argv.extend(["--context", context])
+        output = _run_kubectl(base_argv, context, timeout)
+        (destination / filename).write_text(output, encoding="utf-8")
 
+    for filename, base_argv in OPTIONAL_LIVE_COMMANDS:
+        (destination / filename).unlink(missing_ok=True)
         try:
-            completed = subprocess.run(
-                argv,
-                capture_output=True,
-                text=True,
-                check=True,
-                shell=False,
-                timeout=timeout,
-            )
-        except FileNotFoundError as exc:
-            raise RuntimeError("kubectl executable not found on PATH") from exc
-        except subprocess.CalledProcessError as exc:
-            stderr = (exc.stderr or "").strip()
-            raise RuntimeError(
-                f"Command {' '.join(argv)} failed (exit {exc.returncode}): {stderr}"
-            ) from exc
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(f"Command {' '.join(argv)} timed out after {timeout}s") from exc
-
-        try:
-            json.loads(completed.stdout)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"Command {' '.join(argv)} did not return valid JSON: {exc}") from exc
-
-        (destination / filename).write_text(completed.stdout, encoding="utf-8")
+            output = _run_kubectl(base_argv, context, timeout)
+        except (RuntimeError, ValueError):
+            continue
+        (destination / filename).write_text(output, encoding="utf-8")
 
     return collect_dir(destination)
