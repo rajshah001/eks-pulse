@@ -6,15 +6,18 @@ from eks_pulse.checks import (
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
     check_default_service_account,
+    check_emptydir_size_limit,
     check_host_namespaces,
     check_namespace_pod_security,
     check_privileged_containers,
     check_resource_limits,
     check_run_as_non_root,
     format_resource_id,
+    run_security_checks,
     sanitize_name,
     sanitize_text,
 )
+from eks_pulse.collect import ClusterSnapshot
 
 
 def _pod(
@@ -108,6 +111,108 @@ def test_sec002_host_namespaces_both_outcomes() -> None:
     assert by_res["prod/bad-pid-ipc"].status == "FAIL"
     assert "hostPID" in by_res["prod/bad-pid-ipc"].detail
     assert "hostIPC" in by_res["prod/bad-pid-ipc"].detail
+
+
+# --- SEC-027: emptyDir sizeLimit ---
+
+
+def test_sec027_emptydir_size_limit_all_outcomes() -> None:
+    unbounded = {"name": "scratch", "emptyDir": {}}
+    later = {"name": "zeta", "emptyDir": {}}
+    bounded = {"name": "cache", "emptyDir": {"sizeLimit": "1Gi"}}
+
+    def mount(volume: dict) -> dict:
+        return {"name": volume["name"], "mountPath": f"/{volume['name']}"}
+
+    pods = [
+        _pod("no-volumes", spec={"containers": [{"name": "app"}]}),
+        _pod(
+            "bounded",
+            spec={
+                "volumes": [bounded],
+                "containers": [{"name": "app", "volumeMounts": [mount(bounded)]}],
+            },
+        ),
+        _pod(
+            "unbounded",
+            spec={
+                "volumes": [unbounded],
+                "containers": [{"name": "app", "volumeMounts": [mount(unbounded)]}],
+            },
+        ),
+        _pod(
+            "init-only",
+            spec={
+                "volumes": [unbounded],
+                "initContainers": [{"name": "setup", "volumeMounts": [mount(unbounded)]}],
+            },
+        ),
+        _pod(
+            "ephemeral-only",
+            spec={
+                "volumes": [unbounded],
+                "ephemeralContainers": [{"name": "debug", "volumeMounts": [mount(unbounded)]}],
+            },
+        ),
+        _pod("unmounted", spec={"volumes": [unbounded], "containers": [{"name": "app"}]}),
+        _pod("malformed-volumes", spec={"volumes": unbounded, "containers": [{"name": "app"}]}),
+        _pod(
+            "null-emptydir",
+            spec={
+                "volumes": [{"name": "config", "emptyDir": None}],
+                "containers": [{"name": "app", "volumeMounts": [mount({"name": "config"})]}],
+            },
+        ),
+        _pod(
+            "mixed",
+            spec={
+                "volumes": [bounded, {"name": "orphan", "emptyDir": {}}, unbounded, later],
+                "containers": [
+                    {
+                        "name": "app",
+                        "volumeMounts": [mount(later), mount(bounded), mount(unbounded)],
+                    }
+                ],
+            },
+        ),
+        _pod(
+            "malformed-entries",
+            spec={
+                "volumes": [None, "scratch", {"name": ["scratch"], "emptyDir": {}}, unbounded],
+                "containers": [
+                    {
+                        "name": "app",
+                        "volumeMounts": [None, "scratch", {"name": ["scratch"]}, mount(unbounded)],
+                    }
+                ],
+            },
+        ),
+    ]
+    results = check_emptydir_size_limit(pods)
+    by_res = {r.resource: r for r in results}
+    assert len(results) == len(pods)
+    assert {r.check_id for r in results} == {"SEC-027"}
+    assert {r.severity for r in results} == {"MEDIUM"}
+    assert by_res["prod/no-volumes"].status == "PASS"
+    assert by_res["prod/bounded"].status == "PASS"
+    assert by_res["prod/unbounded"].status == "FAIL"
+    assert by_res["prod/init-only"].status == "FAIL"
+    assert by_res["prod/ephemeral-only"].status == "FAIL"
+    assert by_res["prod/unmounted"].status == "PASS"
+    assert by_res["prod/malformed-volumes"].status == "PASS"
+    assert by_res["prod/null-emptydir"].status == "PASS"
+    assert by_res["prod/mixed"].status == "FAIL"
+    assert by_res["prod/malformed-entries"].status == "FAIL"
+    assert by_res["prod/mixed"].detail == (
+        "Pod mounts emptyDir volume(s) without sizeLimit: scratch, zeta."
+    )
+    assert by_res["prod/malformed-entries"].detail == (
+        "Pod mounts emptyDir volume(s) without sizeLimit: scratch."
+    )
+
+    snapshot = ClusterSnapshot(pods=pods, nodes=[], namespaces=[], cluster_role_bindings=[])
+    wired = {r.resource: r.status for r in run_security_checks(snapshot) if r.check_id == "SEC-027"}
+    assert wired == {r.resource: r.status for r in results}
 
 
 # --- SEC-003: runAsNonRoot / non-zero runAsUser ---

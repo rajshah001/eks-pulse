@@ -57,6 +57,7 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
     ),
+    "SEC-027": ("security", "MEDIUM", "Pod mounts emptyDir volume without sizeLimit"),
     "FIN-001": (
         "finops",
         "MEDIUM",
@@ -556,6 +557,54 @@ def check_cluster_admin_bindings(
     return results
 
 
+def check_emptydir_size_limit(pods: list[dict[str, Any]]) -> list[Result]:
+    """SEC-027: Flag pods that mount an emptyDir volume without a sizeLimit."""
+    results: list[Result] = []
+    for pod in pods:
+        namespace, pod_name, spec = _pod_meta(pod)
+        resource_id = format_resource_id(namespace, pod_name)
+        mounted = {
+            mount["name"]
+            for _, container, _ in _iter_pod_containers(pod)
+            for mount in _as_list(container.get("volumeMounts"))
+            if isinstance(mount, dict) and isinstance(mount.get("name"), str)
+        }
+        unbounded = {
+            volume["name"]
+            for volume in _as_list(spec.get("volumes"))
+            if isinstance(volume, dict)
+            and isinstance(volume.get("name"), str)
+            and isinstance(volume.get("emptyDir"), dict)
+            and not volume["emptyDir"].get("sizeLimit")
+        }
+        offenders = sorted(sanitize_name(name) for name in mounted & unbounded)
+        if offenders:
+            results.append(
+                Result(
+                    check_id="SEC-027",
+                    severity="MEDIUM",
+                    resource=resource_id,
+                    status="FAIL",
+                    detail=(
+                        f"Pod mounts emptyDir volume(s) without sizeLimit: {', '.join(offenders)}."
+                    ),
+                    category="security",
+                )
+            )
+        else:
+            results.append(
+                Result(
+                    check_id="SEC-027",
+                    severity="MEDIUM",
+                    resource=resource_id,
+                    status="PASS",
+                    detail="Pod does not mount an emptyDir volume without sizeLimit.",
+                    category="security",
+                )
+            )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +616,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_emptydir_size_limit(snapshot.pods))
     return results
