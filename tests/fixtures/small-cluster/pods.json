@@ -64,7 +64,8 @@
             "name": "agent",
             "image": "example.invalid/debug-agent:0.1.0",
             "securityContext": {
-              "privileged": true
+              "privileged": true,
+              "procMount": "Unmasked"
             },
             "resources": {
               "requests": {

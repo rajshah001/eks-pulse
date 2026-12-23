@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 from eks_pulse.checks import (
+    CHECK_DESCRIPTIONS,
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
     check_default_service_account,
     check_host_namespaces,
     check_namespace_pod_security,
     check_privileged_containers,
+    check_proc_mount,
     check_resource_limits,
     check_run_as_non_root,
     format_resource_id,
+    run_security_checks,
     sanitize_name,
     sanitize_text,
 )
+from eks_pulse.collect import ClusterSnapshot
 
 
 def _pod(
@@ -301,3 +305,97 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-023: Unmasked proc mount ---
+
+
+def test_sec023_proc_mount_both_outcomes_across_container_types() -> None:
+    pods = [
+        _pod(
+            "unmasked",
+            spec={
+                "containers": [{"name": "app", "securityContext": {"procMount": "Unmasked"}}],
+                "initContainers": [{"name": "setup", "securityContext": {"procMount": "Unmasked"}}],
+                "ephemeralContainers": [
+                    {"name": "debug", "securityContext": {"procMount": "unmasked"}}
+                ],
+            },
+        ),
+        _pod(
+            "default",
+            spec={"containers": [{"name": "app", "securityContext": {"procMount": "Default"}}]},
+        ),
+        _pod("unset", spec={"containers": [{"name": "app"}]}),
+        _pod(
+            "non-string",
+            spec={"containers": [{"name": "app", "securityContext": {"procMount": True}}]},
+        ),
+    ]
+    results = check_proc_mount(pods)
+    by_res = {r.resource: r for r in results}
+    assert by_res["prod/unmasked/app"].status == "FAIL"
+    assert by_res["prod/unmasked/init:setup"].status == "FAIL"
+    assert by_res["prod/unmasked/ephemeral:debug"].status == "FAIL"
+    assert by_res["prod/default/app"].status == "PASS"
+    assert by_res["prod/unset/app"].status == "PASS"
+    assert by_res["prod/non-string/app"].status == "PASS"
+    assert len(results) == 6
+    assert {r.check_id for r in results} == {"SEC-023"}
+    assert {r.severity for r in results} == {"HIGH"}
+    assert {r.category for r in results} == {"security"}
+
+
+def test_sec023_pod_level_proc_mount_inherited_unless_container_sets_its_own() -> None:
+    pods = [
+        _pod(
+            "pod-unmasked",
+            spec={
+                "securityContext": {"procMount": "Unmasked"},
+                "containers": [
+                    {"name": "inherited"},
+                    {"name": "null", "securityContext": {"procMount": None}},
+                    {"name": "override", "securityContext": {"procMount": "Default"}},
+                ],
+            },
+        ),
+        _pod(
+            "pod-default",
+            spec={
+                "securityContext": {"procMount": "Default"},
+                "containers": [{"name": "inherited"}],
+            },
+        ),
+    ]
+    results = check_proc_mount(pods)
+    by_res = {r.resource: r for r in results}
+    assert by_res["prod/pod-unmasked/inherited"].status == "FAIL"
+    assert "inherits pod" in by_res["prod/pod-unmasked/inherited"].detail
+    assert by_res["prod/pod-unmasked/null"].status == "FAIL"
+    assert by_res["prod/pod-unmasked/override"].status == "PASS"
+    assert by_res["prod/pod-default/inherited"].status == "PASS"
+
+
+def test_sec023_is_registered_and_run_with_the_other_security_checks() -> None:
+    assert CHECK_DESCRIPTIONS["SEC-023"] == (
+        "security",
+        "HIGH",
+        "Container requests an unmasked proc mount",
+    )
+    snapshot = ClusterSnapshot(
+        pods=[
+            _pod(
+                "unmasked",
+                spec={
+                    "containers": [{"name": "app", "securityContext": {"procMount": "Unmasked"}}]
+                },
+            )
+        ],
+        nodes=[],
+        namespaces=[],
+        cluster_role_bindings=[],
+    )
+    sec023 = [r for r in run_security_checks(snapshot) if r.check_id == "SEC-023"]
+    assert [(r.resource, r.status, r.severity) for r in sec023] == [
+        ("prod/unmasked/app", "FAIL", "HIGH")
+    ]
