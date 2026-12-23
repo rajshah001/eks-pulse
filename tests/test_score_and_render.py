@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from eks_pulse.checks import Result
+from eks_pulse.checks import CHECK_DESCRIPTIONS, Result
 from eks_pulse.render import render_html, render_json
 from eks_pulse.score import compute_score
 
@@ -112,3 +112,18 @@ def test_render_json_structure() -> None:
     payload = render_json(results, summary, min_score=80.0)
     assert '"overall_score": 100.0' in payload
     assert '"gate_passed": true' in payload
+
+
+def test_render_html_describes_sec022_from_check_descriptions() -> None:
+    results = [
+        Result(
+            "SEC-022",
+            "CRITICAL",
+            "clusterrolebinding/everyone-admin",
+            "FAIL",
+            "grants cluster-admin to broad subject(s)",
+            "security",
+        )
+    ]
+    doc = render_html(results, compute_score(results))
+    assert CHECK_DESCRIPTIONS["SEC-022"][2] in doc
