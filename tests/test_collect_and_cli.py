@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -197,3 +198,39 @@ def test_end_to_end_html_contains_overall_score_and_all_fail_resources(tmp_path:
     assert "<link" not in html_text.lower()
     assert "http://" not in html_text.lower()
     assert "https://" not in html_text.lower()
+
+
+def test_cli_reports_sec033_for_control_plane_role_granted_to_non_system_subject(
+    tmp_path: Path,
+) -> None:
+    snapshot_dir = tmp_path / "snapshot"
+    shutil.copytree(FIXTURE_DIR, snapshot_dir)
+    crb_path = snapshot_dir / "clusterrolebindings.json"
+    bindings = json.loads(crb_path.read_text(encoding="utf-8"))
+    bindings["items"].append(
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRoleBinding",
+            "metadata": {"name": "dev-scheduler-bad"},
+            "roleRef": {
+                "apiGroup": "rbac.authorization.k8s.io",
+                "kind": "ClusterRole",
+                "name": "system:kube-scheduler",
+            },
+            "subjects": [{"kind": "User", "name": "contractor-example"}],
+        }
+    )
+    crb_path.write_text(json.dumps(bindings), encoding="utf-8")
+
+    res = runner.invoke(
+        app,
+        ["scan", "--input-dir", str(snapshot_dir), "--format", "json", "--min-score", "0"],
+    )
+
+    assert res.exit_code == 0
+    sec033 = [r for r in json.loads(res.stdout)["results"] if r["check_id"] == "SEC-033"]
+    assert sorted((r["resource"], r["status"]) for r in sec033) == [
+        ("clusterrolebinding/cluster-admin", "PASS"),
+        ("clusterrolebinding/dev-cluster-admin-fail", "PASS"),
+        ("clusterrolebinding/dev-scheduler-bad", "FAIL"),
+    ]

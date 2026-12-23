@@ -22,6 +22,14 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _SYSTEM_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease"})
 _ENFORCE_LABEL = "pod-security.kubernetes.io/enforce"
 _VALID_SAFE_PSA_LEVELS = frozenset({"baseline", "restricted"})
+_CONTROL_PLANE_ROLES = frozenset(
+    {
+        "system:kube-controller-manager",
+        "system:kube-scheduler",
+        "system:node",
+        "system:node-proxier",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -56,6 +64,12 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "security",
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
+    ),
+    "SEC-033": (
+        "security",
+        "HIGH",
+        "ClusterRoleBinding grants system:kube-controller-manager, system:kube-scheduler, "
+        "system:node, or system:node-proxier to non-system subject",
     ),
     "FIN-001": (
         "finops",
@@ -556,6 +570,56 @@ def check_cluster_admin_bindings(
     return results
 
 
+def check_control_plane_role_bindings(
+    cluster_role_bindings: list[dict[str, Any]],
+) -> list[Result]:
+    """SEC-033: Flag ClusterRoleBindings granting control-plane roles to non-system subjects."""
+    results: list[Result] = []
+    for binding in cluster_role_bindings:
+        meta = _as_dict(binding.get("metadata"))
+        binding_name = sanitize_name(meta.get("name"), fallback="unknown-binding")
+        resource_id = format_resource_id("clusterrolebinding", binding_name)
+
+        role_ref = _as_dict(binding.get("roleRef"))
+        role_name = role_ref.get("name") if isinstance(role_ref.get("name"), str) else ""
+        non_system = [
+            s
+            for s in _as_list(binding.get("subjects"))
+            if isinstance(s, dict) and not _is_system_subject(s)
+        ]
+
+        if role_name in _CONTROL_PLANE_ROLES and non_system:
+            subject_list = ", ".join(_format_subject(s) for s in non_system)
+            results.append(
+                Result(
+                    check_id="SEC-033",
+                    severity="HIGH",
+                    resource=resource_id,
+                    status="FAIL",
+                    detail=(
+                        f"ClusterRoleBinding grants control-plane role '{role_name}' "
+                        f"to non-system subject(s): {subject_list}."
+                    ),
+                    category="security",
+                )
+            )
+        else:
+            results.append(
+                Result(
+                    check_id="SEC-033",
+                    severity="HIGH",
+                    resource=resource_id,
+                    status="PASS",
+                    detail=(
+                        "ClusterRoleBinding does not grant a control-plane role "
+                        "to non-system subjects."
+                    ),
+                    category="security",
+                )
+            )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +631,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_control_plane_role_bindings(snapshot.cluster_role_bindings))
     return results

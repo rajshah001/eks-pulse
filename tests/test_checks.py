@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from eks_pulse.checks import (
+    CHECK_DESCRIPTIONS,
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
+    check_control_plane_role_bindings,
     check_default_service_account,
     check_host_namespaces,
     check_namespace_pod_security,
@@ -12,9 +14,11 @@ from eks_pulse.checks import (
     check_resource_limits,
     check_run_as_non_root,
     format_resource_id,
+    run_security_checks,
     sanitize_name,
     sanitize_text,
 )
+from eks_pulse.collect import ClusterSnapshot
 
 
 def _pod(
@@ -301,3 +305,144 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-033: ClusterRoleBinding to control-plane roles ---
+
+
+def test_sec033_control_plane_role_bindings_both_outcomes() -> None:
+    bindings = [
+        {
+            "metadata": {"name": "system:kube-controller-manager"},
+            "roleRef": {"kind": "ClusterRole", "name": "system:kube-controller-manager"},
+            "subjects": [{"kind": "User", "name": "system:kube-controller-manager"}],
+        },
+        {
+            "metadata": {"name": "system:node"},
+            "roleRef": {"kind": "ClusterRole", "name": "system:node"},
+            "subjects": [{"kind": "Group", "name": "system:nodes"}],
+        },
+        {
+            "metadata": {"name": "system:node-proxier"},
+            "roleRef": {"kind": "ClusterRole", "name": "system:node-proxier"},
+            "subjects": [{"kind": "User", "name": "system:kube-proxy"}],
+        },
+        {
+            "metadata": {"name": "system:kube-scheduler"},
+            "roleRef": {"kind": "ClusterRole", "name": "system:kube-scheduler"},
+            "subjects": [{"kind": "User", "name": "system:kube-scheduler"}],
+        },
+        {
+            "metadata": {"name": "dev-controller-manager-user-bad"},
+            "roleRef": {"kind": "ClusterRole", "name": "system:kube-controller-manager"},
+            "subjects": [{"kind": "User", "name": "alice"}],
+        },
+        {
+            "metadata": {"name": "dev-scheduler-group-bad"},
+            "roleRef": {"kind": "ClusterRole", "name": "system:kube-scheduler"},
+            "subjects": [{"kind": "Group", "name": "developers"}],
+        },
+        {
+            "metadata": {"name": "dev-node-sa-bad"},
+            "roleRef": {"kind": "ClusterRole", "name": "system:node"},
+            "subjects": [{"kind": "ServiceAccount", "name": "ci-runner", "namespace": "default"}],
+        },
+        {
+            "metadata": {"name": "dev-node-proxier-mixed-bad"},
+            "roleRef": {"kind": "ClusterRole", "name": "system:node-proxier"},
+            "subjects": [
+                {"kind": "User", "name": "system:kube-proxy"},
+                {"kind": "ServiceAccount", "name": "proxy-helper", "namespace": "kube-system"},
+                {"kind": "Group", "name": "contractors"},
+            ],
+        },
+        {
+            "metadata": {"name": "dev-readonly"},
+            "roleRef": {"kind": "ClusterRole", "name": "view"},
+            "subjects": [{"kind": "Group", "name": "developers"}],
+        },
+    ]
+    results = check_control_plane_role_bindings(bindings)
+    by_res = {r.resource: r for r in results}
+
+    assert len(results) == len(bindings)
+    assert {r.check_id for r in results} == {"SEC-033"}
+    assert {r.severity for r in results} == {"HIGH"}
+    assert {r.category for r in results} == {"security"}
+
+    assert by_res["clusterrolebinding/system:kube-controller-manager"].status == "PASS"
+    assert by_res["clusterrolebinding/system:node"].status == "PASS"
+    assert by_res["clusterrolebinding/system:node-proxier"].status == "PASS"
+    assert by_res["clusterrolebinding/system:kube-scheduler"].status == "PASS"
+    assert by_res["clusterrolebinding/dev-readonly"].status == "PASS"
+
+    user_fail = by_res["clusterrolebinding/dev-controller-manager-user-bad"]
+    assert user_fail.status == "FAIL"
+    assert "system:kube-controller-manager" in user_fail.detail
+    assert "User:alice" in user_fail.detail
+
+    group_fail = by_res["clusterrolebinding/dev-scheduler-group-bad"]
+    assert group_fail.status == "FAIL"
+    assert "Group:developers" in group_fail.detail
+
+    sa_fail = by_res["clusterrolebinding/dev-node-sa-bad"]
+    assert sa_fail.status == "FAIL"
+    assert "ServiceAccount:default/ci-runner" in sa_fail.detail
+
+    mixed_fail = by_res["clusterrolebinding/dev-node-proxier-mixed-bad"]
+    assert mixed_fail.status == "FAIL"
+    assert "system:node-proxier" in mixed_fail.detail
+    assert "Group:contractors" in mixed_fail.detail
+    assert "system:kube-proxy" not in mixed_fail.detail
+    assert "proxy-helper" not in mixed_fail.detail
+
+
+def test_sec033_tolerates_malformed_bindings_and_empty_subjects() -> None:
+    bindings = [
+        # Upstream ships the default system:node binding with no subjects.
+        {
+            "metadata": {"name": "system:node"},
+            "roleRef": {"kind": "ClusterRole", "name": "system:node"},
+        },
+        {},
+        {"roleRef": "system:node", "subjects": "system:nodes"},
+        {
+            "metadata": {"name": "\x1b[31mbad"},
+            "roleRef": {"kind": "ClusterRole", "name": "system:node"},
+            "subjects": [{"kind": "User"}, "junk", None],
+        },
+    ]
+    results = check_control_plane_role_bindings(bindings)
+
+    assert [r.status for r in results] == ["PASS", "PASS", "PASS", "FAIL"]
+    assert [r.resource for r in results] == [
+        "clusterrolebinding/system:node",
+        "clusterrolebinding/unknown-binding",
+        "clusterrolebinding/unknown-binding",
+        "clusterrolebinding/bad",
+    ]
+    assert "system:node" in results[3].detail
+    assert "User:unknown" in results[3].detail
+    assert check_control_plane_role_bindings([]) == []
+
+
+def test_sec033_registered_and_run_with_sec008_in_aggregate_path() -> None:
+    assert CHECK_DESCRIPTIONS["SEC-033"][:2] == ("security", "HIGH")
+
+    snapshot = ClusterSnapshot(
+        pods=[],
+        nodes=[],
+        namespaces=[],
+        cluster_role_bindings=[
+            {
+                "metadata": {"name": "dev-scheduler-bad"},
+                "roleRef": {"kind": "ClusterRole", "name": "system:kube-scheduler"},
+                "subjects": [{"kind": "User", "name": "alice"}],
+            }
+        ],
+    )
+    by_check = {r.check_id: r for r in run_security_checks(snapshot)}
+
+    # SEC-008 only covers cluster-admin and system:masters, so it passes here.
+    assert by_check["SEC-008"].status == "PASS"
+    assert by_check["SEC-033"].status == "FAIL"
