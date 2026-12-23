@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from eks_pulse.checks import (
+    CHECK_DESCRIPTIONS,
     check_allow_privilege_escalation,
+    check_app_armor_unconfined,
     check_cluster_admin_bindings,
     check_default_service_account,
     check_host_namespaces,
@@ -12,9 +14,11 @@ from eks_pulse.checks import (
     check_resource_limits,
     check_run_as_non_root,
     format_resource_id,
+    run_security_checks,
     sanitize_name,
     sanitize_text,
 )
+from eks_pulse.collect import ClusterSnapshot
 
 
 def _pod(
@@ -301,3 +305,194 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-026: AppArmor Unconfined profile ---
+
+
+def test_sec026_app_armor_unconfined_both_outcomes() -> None:
+    pods = [
+        _pod("unset", spec={"containers": [{"name": "app"}]}),
+        _pod(
+            "confining",
+            spec={
+                "securityContext": {"appArmorProfile": {"type": "RuntimeDefault"}},
+                "containers": [
+                    {
+                        "name": "app",
+                        "securityContext": {
+                            "appArmorProfile": {"type": "Localhost", "localhostProfile": "web"}
+                        },
+                    },
+                    {"name": "sidecar"},
+                ],
+            },
+        ),
+        _pod(
+            "pod-unconfined",
+            spec={
+                "securityContext": {"appArmorProfile": {"type": "Unconfined"}},
+                "containers": [{"name": "app"}],
+                "initContainers": [{"name": "setup"}],
+            },
+        ),
+    ]
+    results = check_app_armor_unconfined(pods)
+    by_res = {r.resource: r for r in results}
+    assert len(results) == 5
+    assert by_res["prod/unset/app"].status == "PASS"
+    assert by_res["prod/confining/app"].status == "PASS"
+    assert by_res["prod/confining/sidecar"].status == "PASS"
+
+    for resource in ("prod/pod-unconfined/app", "prod/pod-unconfined/init:setup"):
+        failed = by_res[resource]
+        assert failed.check_id == "SEC-026"
+        assert failed.severity == "HIGH"
+        assert failed.category == "security"
+        assert failed.status == "FAIL"
+        assert "Pod securityContext" in failed.detail
+        assert "Unconfined" in failed.detail
+
+
+def test_sec026_app_armor_container_overrides_pod() -> None:
+    pods = [
+        _pod(
+            "confining-pod",
+            spec={
+                "securityContext": {"appArmorProfile": {"type": "RuntimeDefault"}},
+                "containers": [
+                    {
+                        "name": "escape",
+                        "securityContext": {"appArmorProfile": {"type": "Unconfined"}},
+                    },
+                    {"name": "sibling"},
+                ],
+            },
+        ),
+    ]
+    by_res = {r.resource: r for r in check_app_armor_unconfined(pods)}
+    assert by_res["prod/confining-pod/escape"].status == "FAIL"
+    assert "Container securityContext" in by_res["prod/confining-pod/escape"].detail
+    assert by_res["prod/confining-pod/sibling"].status == "PASS"
+
+
+def test_sec026_app_armor_pod_overridden_by_container() -> None:
+    pods = [
+        _pod(
+            "unconfined-pod",
+            spec={
+                "securityContext": {"appArmorProfile": {"type": "Unconfined"}},
+                "containers": [
+                    {
+                        "name": "guarded",
+                        "securityContext": {"appArmorProfile": {"type": "RuntimeDefault"}},
+                    },
+                    {"name": "sibling"},
+                ],
+            },
+        ),
+    ]
+    by_res = {r.resource: r for r in check_app_armor_unconfined(pods)}
+    assert by_res["prod/unconfined-pod/guarded"].status == "PASS"
+    assert by_res["prod/unconfined-pod/sibling"].status == "FAIL"
+    assert "Pod securityContext" in by_res["prod/unconfined-pod/sibling"].detail
+
+
+def test_sec026_app_armor_tolerates_malformed_context_and_fails_closed_on_unknown() -> None:
+    malformed = [
+        _pod(
+            "null",
+            spec={
+                "securityContext": None,
+                "containers": [{"name": "app", "securityContext": None}],
+            },
+        ),
+        _pod(
+            "wrong-shape",
+            spec={
+                "securityContext": "oops",
+                "containers": [
+                    {"name": "app", "securityContext": {"appArmorProfile": ["Unconfined"]}}
+                ],
+            },
+        ),
+        _pod(
+            "empty-type",
+            spec={
+                "securityContext": {"appArmorProfile": {}},
+                "containers": [
+                    {"name": "app", "securityContext": {"appArmorProfile": {"type": ""}}}
+                ],
+            },
+        ),
+        _pod(
+            "non-string-type",
+            spec={
+                "containers": [{"name": "app", "securityContext": {"appArmorProfile": {"type": 5}}}]
+            },
+        ),
+    ]
+    assert [r.status for r in check_app_armor_unconfined(malformed)] == ["PASS"] * 4
+
+    unknown = check_app_armor_unconfined(
+        [
+            _pod(
+                "typo",
+                spec={
+                    "securityContext": {"appArmorProfile": {"type": "Unmasked"}},
+                    "containers": [{"name": "app"}],
+                },
+            ),
+            _pod(
+                "lowercase",
+                spec={
+                    "containers": [
+                        {
+                            "name": "app",
+                            "securityContext": {"appArmorProfile": {"type": "unconfined"}},
+                        }
+                    ]
+                },
+            ),
+        ]
+    )
+    assert [r.status for r in unknown] == ["FAIL", "FAIL"]
+    assert "Unmasked" in unknown[0].detail
+    assert "Pod securityContext" in unknown[0].detail
+    assert "unconfined" in unknown[1].detail
+    assert "Container securityContext" in unknown[1].detail
+
+
+def test_sec026_app_armor_malformed_container_profile_falls_back_to_pod() -> None:
+    pods = [
+        _pod(
+            "pod-unconfined",
+            spec={
+                "securityContext": {"appArmorProfile": {"type": "Unconfined"}},
+                "containers": [
+                    {"name": "empty", "securityContext": {"appArmorProfile": {}}},
+                    {"name": "null-type", "securityContext": {"appArmorProfile": {"type": None}}},
+                    {"name": "int-type", "securityContext": {"appArmorProfile": {"type": 5}}},
+                ],
+            },
+        ),
+    ]
+    results = check_app_armor_unconfined(pods)
+    assert [r.status for r in results] == ["FAIL"] * 3
+    assert all("Pod securityContext" in r.detail for r in results)
+
+
+def test_sec026_is_registered_and_run_with_security_checks() -> None:
+    assert CHECK_DESCRIPTIONS["SEC-026"][:2] == ("security", "HIGH")
+    pods = [
+        _pod(
+            "bad",
+            spec={
+                "securityContext": {"appArmorProfile": {"type": "Unconfined"}},
+                "containers": [{"name": "app"}],
+            },
+        ),
+    ]
+    snapshot = ClusterSnapshot(pods=pods, nodes=[], namespaces=[], cluster_role_bindings=[])
+    sec026 = [r for r in run_security_checks(snapshot) if r.check_id == "SEC-026"]
+    assert [(r.status, r.resource) for r in sec026] == [("FAIL", "prod/bad/app")]

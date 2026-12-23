@@ -22,6 +22,7 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _SYSTEM_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease"})
 _ENFORCE_LABEL = "pod-security.kubernetes.io/enforce"
 _VALID_SAFE_PSA_LEVELS = frozenset({"baseline", "restricted"})
+_CONFINING_APP_ARMOR_TYPES = frozenset({"RuntimeDefault", "Localhost"})
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,11 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "security",
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
+    ),
+    "SEC-026": (
+        "security",
+        "HIGH",
+        "Container effective appArmorProfile.type is Unconfined or unrecognized",
     ),
     "FIN-001": (
         "finops",
@@ -556,6 +562,60 @@ def check_cluster_admin_bindings(
     return results
 
 
+def _app_armor_profile_type(security_context: Any) -> str | None:
+    """Return the appArmorProfile.type named by a securityContext, or None if unset or malformed."""
+    profile_type = _as_dict(_as_dict(security_context).get("appArmorProfile")).get("type")
+    return profile_type if isinstance(profile_type, str) and profile_type else None
+
+
+def check_app_armor_unconfined(pods: list[dict[str, Any]]) -> list[Result]:
+    """SEC-026: Flag containers whose effective appArmorProfile.type is not confining."""
+    results: list[Result] = []
+    for pod in pods:
+        for resource_id, container, spec in _iter_pod_containers(pod):
+            pod_sc = _as_dict(spec.get("securityContext"))
+            ctr_type = _app_armor_profile_type(container.get("securityContext"))
+            if ctr_type is not None:
+                scope, profile_type = "container", ctr_type
+            else:
+                scope, profile_type = "pod", _app_armor_profile_type(pod_sc)
+
+            if profile_type is None or profile_type in _CONFINING_APP_ARMOR_TYPES:
+                results.append(
+                    Result(
+                        check_id="SEC-026",
+                        severity="HIGH",
+                        resource=resource_id,
+                        status="PASS",
+                        detail="Container does not set or inherit appArmorProfile.type=Unconfined.",
+                        category="security",
+                    )
+                )
+                continue
+
+            if profile_type == "Unconfined":
+                finding = "appArmorProfile.type=Unconfined, disabling AppArmor confinement"
+            else:
+                safe_type = sanitize_name(profile_type, fallback="unknown")
+                finding = f"unrecognized appArmorProfile.type='{safe_type}'"
+            detail = (
+                f"Container securityContext sets {finding}."
+                if scope == "container"
+                else f"Pod securityContext sets {finding}; the container inherits it."
+            )
+            results.append(
+                Result(
+                    check_id="SEC-026",
+                    severity="HIGH",
+                    resource=resource_id,
+                    status="FAIL",
+                    detail=detail,
+                    category="security",
+                )
+            )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +627,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_app_armor_unconfined(snapshot.pods))
     return results
