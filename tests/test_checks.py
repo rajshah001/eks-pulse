@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from eks_pulse.checks import (
+    CHECK_DESCRIPTIONS,
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
     check_default_service_account,
@@ -11,10 +12,13 @@ from eks_pulse.checks import (
     check_privileged_containers,
     check_resource_limits,
     check_run_as_non_root,
+    check_secret_env_literals,
     format_resource_id,
+    run_security_checks,
     sanitize_name,
     sanitize_text,
 )
+from eks_pulse.collect import ClusterSnapshot
 
 
 def _pod(
@@ -301,3 +305,189 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-019: Secret-named env vars hardcoded as literal values ---
+
+
+def test_sec019_secret_env_literals_both_outcomes() -> None:
+    pods = [
+        _pod(
+            "leak",
+            spec={
+                "containers": [
+                    {"name": "app", "env": [{"name": "DB_PASSWORD", "value": "hunter2"}]}
+                ]
+            },
+        ),
+        _pod(
+            "ref",
+            spec={
+                "containers": [
+                    {
+                        "name": "app",
+                        "env": [
+                            {
+                                "name": "DB_PASSWORD",
+                                "valueFrom": {
+                                    "secretKeyRef": {"name": "db-creds", "key": "password"}
+                                },
+                            }
+                        ],
+                    }
+                ]
+            },
+        ),
+        _pod(
+            "file",
+            spec={
+                "containers": [
+                    {"name": "app", "env": [{"name": "TOKEN_FILE", "value": "/var/run/token"}]}
+                ]
+            },
+        ),
+    ]
+    results = check_secret_env_literals(pods)
+    by_res = {r.resource: r for r in results}
+
+    assert by_res["prod/leak/app"].status == "FAIL"
+    assert by_res["prod/leak/app"].check_id == "SEC-019"
+    assert by_res["prod/leak/app"].severity == "MEDIUM"
+    assert by_res["prod/leak/app"].category == "security"
+    assert "DB_PASSWORD" in by_res["prod/leak/app"].detail
+    assert "hunter2" not in repr(results)
+    assert by_res["prod/ref/app"].status == "PASS"
+    assert by_res["prod/file/app"].status == "PASS"
+
+
+def test_sec019_matches_secret_name_suffixes_case_insensitively() -> None:
+    cases = [
+        ("db_password", "FAIL"),
+        ("user_passwd", "FAIL"),
+        ("signing_secret", "FAIL"),
+        ("github_token", "FAIL"),
+        ("my_api_key", "FAIL"),
+        ("aws_access_key", "FAIL"),
+        ("tls_private_key", "FAIL"),
+        ("MYTOKEN", "FAIL"),
+        ("PASSWORD_ROTATOR", "PASS"),
+        ("TOKEN_FILE", "PASS"),
+        ("API_KEYS", "PASS"),
+        ("LOG_LEVEL", "PASS"),
+    ]
+    pods = [
+        _pod(
+            "names",
+            spec={
+                "containers": [
+                    {"name": name.lower(), "env": [{"name": name, "value": "x"}]}
+                    for name, _ in cases
+                ]
+            },
+        )
+    ]
+    results = check_secret_env_literals(pods)
+
+    assert {r.resource: r.status for r in results} == {
+        f"prod/names/{name.lower()}": status for name, status in cases
+    }
+    for result, (name, _) in zip(results, cases, strict=True):
+        assert f"'{name}'" in result.detail
+
+
+def test_sec019_passes_unless_value_is_a_non_empty_literal() -> None:
+    pods = [
+        _pod(
+            "mixed",
+            spec={
+                "containers": [
+                    {"name": "empty", "env": [{"name": "DB_PASSWORD", "value": ""}]},
+                    {"name": "non-string", "env": [{"name": "DB_PASSWORD", "value": 12345}]},
+                    {
+                        "name": "value-from",
+                        "env": [
+                            {
+                                "name": "API_TOKEN",
+                                "value": "",
+                                "valueFrom": {"secretKeyRef": {"name": "api", "key": "token"}},
+                            }
+                        ],
+                    },
+                    {  # FAIL requires valueFrom to be absent
+                        "name": "value-from-with-literal",
+                        "env": [
+                            {
+                                "name": "API_TOKEN",
+                                "value": "unused-literal",
+                                "valueFrom": {"secretKeyRef": {"name": "api", "key": "token"}},
+                            }
+                        ],
+                    },
+                    {"name": "no-env"},  # no env entries: no SEC-019 result
+                ],
+                "initContainers": [
+                    {"name": "migrate", "env": [{"name": "MIGRATION_PASSWORD", "value": "hunter2"}]}
+                ],
+            },
+        )
+    ]
+    results = check_secret_env_literals(pods)
+
+    assert {r.resource: r.status for r in results} == {
+        "prod/mixed/empty": "PASS",
+        "prod/mixed/non-string": "PASS",
+        "prod/mixed/value-from": "PASS",
+        "prod/mixed/value-from-with-literal": "PASS",
+        "prod/mixed/init:migrate": "FAIL",
+    }
+
+
+def test_sec019_tolerates_malformed_env_without_leaking_values() -> None:
+    pods = [
+        _pod(
+            "malformed",
+            spec={
+                "containers": [
+                    {"name": "not-a-list", "env": {"name": "DB_PASSWORD", "value": "hunter2"}},
+                    {
+                        "name": "bad-entries",
+                        "env": [
+                            "hunter2",
+                            None,
+                            {"value": "hunter2"},
+                            {"name": 7, "value": "hunter2"},
+                        ],
+                    },
+                ]
+            },
+        )
+    ]
+    results = check_secret_env_literals(pods)
+
+    assert [(r.resource, r.status) for r in results] == [
+        ("prod/malformed/bad-entries", "PASS"),
+        ("prod/malformed/bad-entries", "PASS"),
+    ]
+    assert "hunter2" not in repr(results)
+
+
+def test_run_security_checks_runs_sec019_with_catalogue_severity() -> None:
+    snapshot = ClusterSnapshot(
+        pods=[
+            _pod(
+                "leak",
+                spec={
+                    "containers": [
+                        {"name": "app", "env": [{"name": "DB_PASSWORD", "value": "hunter2"}]}
+                    ]
+                },
+            )
+        ],
+        nodes=[],
+        namespaces=[],
+        cluster_role_bindings=[],
+    )
+    sec019 = [r for r in run_security_checks(snapshot) if r.check_id == "SEC-019"]
+
+    assert [(r.status, r.severity, r.category) for r in sec019] == [("FAIL", "MEDIUM", "security")]
+    assert CHECK_DESCRIPTIONS["SEC-019"][:2] == ("security", "MEDIUM")

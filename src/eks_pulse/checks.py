@@ -22,6 +22,7 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _SYSTEM_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease"})
 _ENFORCE_LABEL = "pod-security.kubernetes.io/enforce"
 _VALID_SAFE_PSA_LEVELS = frozenset({"baseline", "restricted"})
+_SECRET_ENV_NAME_RE = re.compile(r"(PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|ACCESS_KEY|PRIVATE_KEY)$")
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,7 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
     ),
+    "SEC-019": ("security", "MEDIUM", "Secret-named environment variable set to a literal value"),
     "FIN-001": (
         "finops",
         "MEDIUM",
@@ -556,6 +558,53 @@ def check_cluster_admin_bindings(
     return results
 
 
+def check_secret_env_literals(pods: list[dict[str, Any]]) -> list[Result]:
+    """SEC-019: Flag secret-named env vars set to a non-empty literal value without valueFrom."""
+    results: list[Result] = []
+    for pod in pods:
+        for resource_id, container, _ in _iter_pod_containers(pod):
+            for entry in _as_list(container.get("env")):
+                if not isinstance(entry, dict):
+                    continue
+                name = entry.get("name")
+                safe_name = sanitize_name(name, fallback="unknown")
+                if (
+                    isinstance(entry.get("value"), str)
+                    and entry["value"]
+                    and "valueFrom" not in entry
+                    and isinstance(name, str)
+                    and _SECRET_ENV_NAME_RE.search(name.upper())
+                ):
+                    results.append(
+                        Result(
+                            check_id="SEC-019",
+                            severity="MEDIUM",
+                            resource=resource_id,
+                            status="FAIL",
+                            detail=(
+                                f"Environment variable '{safe_name}' hardcodes a secret-like "
+                                "literal value; use valueFrom."
+                            ),
+                            category="security",
+                        )
+                    )
+                else:
+                    results.append(
+                        Result(
+                            check_id="SEC-019",
+                            severity="MEDIUM",
+                            resource=resource_id,
+                            status="PASS",
+                            detail=(
+                                f"Environment variable '{safe_name}' does not hardcode "
+                                "a secret-like literal value."
+                            ),
+                            category="security",
+                        )
+                    )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +616,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_secret_env_literals(snapshot.pods))
     return results
