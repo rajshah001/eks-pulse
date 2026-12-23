@@ -20,6 +20,7 @@ _MULTI_UNDERSCORE_RE = re.compile(r"_+")
 _WHITESPACE_RE = re.compile(r"\s+")
 
 _SYSTEM_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease"})
+_TERMINAL_POD_PHASES = frozenset({"Succeeded", "Failed"})
 _ENFORCE_LABEL = "pod-security.kubernetes.io/enforce"
 _VALID_SAFE_PSA_LEVELS = frozenset({"baseline", "restricted"})
 
@@ -56,6 +57,11 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "security",
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
+    ),
+    "SEC-038": (
+        "security",
+        "MEDIUM",
+        "Pod sets spec.hostAliases (custom /etc/hosts entries can shadow cluster-internal names)",
     ),
     "FIN-001": (
         "finops",
@@ -556,6 +562,56 @@ def check_cluster_admin_bindings(
     return results
 
 
+def check_host_aliases(pods: list[dict[str, Any]]) -> list[Result]:
+    """SEC-038: Flag non-system, non-terminal pods that set spec.hostAliases."""
+    results: list[Result] = []
+    for pod in pods:
+        namespace, pod_name, spec = _pod_meta(pod)
+        phase = _as_dict(pod.get("status")).get("phase")
+        if namespace in _SYSTEM_NAMESPACES or phase in _TERMINAL_POD_PHASES:
+            continue
+
+        resource_id = format_resource_id(namespace, pod_name)
+        aliases = _as_list(spec.get("hostAliases"))
+        if not aliases:
+            results.append(
+                Result(
+                    check_id="SEC-038",
+                    severity="MEDIUM",
+                    resource=resource_id,
+                    status="PASS",
+                    detail="Pod does not define spec.hostAliases.",
+                    category="security",
+                )
+            )
+            continue
+
+        hostnames = list(
+            dict.fromkeys(
+                sanitize_name(host)
+                for alias in aliases
+                if isinstance(alias, dict)
+                for host in _as_list(alias.get("hostnames"))
+            )
+        )
+        detail = (
+            f"Pod defines spec.hostAliases: {', '.join(hostnames)}."
+            if hostnames
+            else "Pod defines spec.hostAliases with no hostnames."
+        )
+        results.append(
+            Result(
+                check_id="SEC-038",
+                severity="MEDIUM",
+                resource=resource_id,
+                status="FAIL",
+                detail=detail,
+                category="security",
+            )
+        )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +623,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_host_aliases(snapshot.pods))
     return results
