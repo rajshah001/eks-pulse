@@ -102,7 +102,7 @@ Exit codes:
 
 - `0`: scan completed and overall score is greater than or equal to `--min-score`
 - `2`: scan completed (report still written if `--output` is set) and overall score is below `--min-score`
-- `1`: invalid arguments, missing/unreadable manifests, invalid JSON, or `kubectl` failure in `--live` mode
+- `1`: invalid arguments, missing/unreadable manifests, invalid JSON, or failure of a required `kubectl get` command in `--live` mode
 
 ## Live Collection (`--live`)
 
@@ -114,6 +114,10 @@ Exact commands executed by `collect_live()` (each saved as raw JSON):
 2. `kubectl get nodes -o json` -> `nodes.json`
 3. `kubectl get namespaces -o json` -> `namespaces.json`
 4. `kubectl get clusterrolebindings -o json` -> `clusterrolebindings.json`
+5. `kubectl get jobs.batch -A -o json` -> `jobs.json`
+6. `kubectl get cronjobs.batch -A -o json` -> `cronjobs.json`
+
+Commands 5 and 6 are optional. When `kubectl` cannot list `jobs.batch` or `cronjobs.batch` (for example RBAC forbids it or the API is not served), `collect_live()` skips that command and leaves its file out instead of failing the scan.
 
 To include EC2 Spot share scoring in an offline snapshot directory, save AWS EC2 inventory alongside those files as `ec2_instances.json`:
 
@@ -145,7 +149,7 @@ Each check result is weighted by severity (`CRITICAL=4`, `HIGH=3`, `MEDIUM=2`, `
 ## Limits
 
 - **Static posture only**: `eks-pulse` evaluates point-in-time manifest snapshots. It does not observe runtime behavior, network traffic, audit logs, or admission controller decisions.
-- **No Kubernetes API-server calls**: `eks-pulse` does not embed a Kubernetes client library or talk to the API server directly; `--live` only invokes the four read-only `kubectl get` commands listed above.
+- **No Kubernetes API-server calls**: `eks-pulse` does not embed a Kubernetes client library or talk to the API server directly; `--live` only invokes the six read-only `kubectl get` commands listed above (four required, two optional).
 - **No vulnerability scanning**: `eks-pulse` does not inspect container images, OS packages, SBOMs, or CVE databases.
 - **Kubelet data comes from the Node object**: kubelet version skew and allocatable capacity are read from `Node.status.nodeInfo.kubeletVersion` and `Node.status.allocatable`, not queried from kubelet endpoints.
 - **Requests-based right-sizing hints**: node CPU and memory percentages compare active pod `resources.requests` against node `status.allocatable`, not real-time utilization metrics from Metrics Server or Prometheus.

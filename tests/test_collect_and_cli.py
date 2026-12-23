@@ -12,12 +12,24 @@ from typer.testing import CliRunner
 
 from eks_pulse.checks import run_security_checks
 from eks_pulse.cli import app
-from eks_pulse.collect import LIVE_COMMANDS, collect_dir, collect_live
+from eks_pulse.collect import (
+    LIVE_COMMANDS,
+    OPTIONAL_LIVE_COMMANDS,
+    collect_dir,
+    collect_live,
+)
 from eks_pulse.finops import run_finops_checks
 from eks_pulse.score import compute_score
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "small-cluster"
 runner = CliRunner()
+_EMPTY_LIST = json.dumps({"apiVersion": "v1", "kind": "List", "items": []})
+
+
+def _completed(stdout: str = _EMPTY_LIST) -> MagicMock:
+    completed = MagicMock(spec=subprocess.CompletedProcess)
+    completed.stdout = stdout
+    return completed
 
 
 def test_collect_dir_loads_small_cluster_fixture() -> None:
@@ -48,21 +60,40 @@ def test_collect_dir_allows_missing_optional_ec2_file(tmp_path: Path) -> None:
     assert snapshot.pods == []
 
 
+def test_collect_dir_treats_job_manifests_as_optional(tmp_path: Path) -> None:
+    for filename, _ in LIVE_COMMANDS:
+        (tmp_path / filename).write_text(_EMPTY_LIST, encoding="utf-8")
+
+    assert collect_dir(tmp_path).jobs is None
+    assert collect_dir(tmp_path).cronjobs is None
+
+    (tmp_path / "jobs.json").write_text(_EMPTY_LIST, encoding="utf-8")
+    snapshot = collect_dir(tmp_path)
+    assert snapshot.jobs == []
+    assert snapshot.cronjobs is None
+
+    (tmp_path / "jobs.json").write_text('{"items": "not-a-list"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="'items' must be a JSON array"):
+        collect_dir(tmp_path)
+
+
 def test_collect_live_runs_readonly_kubectl_commands_without_shell(tmp_path: Path) -> None:
-    empty_list = json.dumps({"apiVersion": "v1", "kind": "List", "items": []})
     fake_completed = MagicMock(spec=subprocess.CompletedProcess)
-    fake_completed.stdout = empty_list
+    fake_completed.stdout = _EMPTY_LIST
     fake_completed.stderr = ""
     fake_completed.returncode = 0
 
     with patch("eks_pulse.collect.subprocess.run", return_value=fake_completed) as mock_run:
         snapshot = collect_live(tmp_path, context="staging-eks")
 
+    all_commands = (*LIVE_COMMANDS, *OPTIONAL_LIVE_COMMANDS)
     assert snapshot.pods == []
-    assert mock_run.call_count == len(LIVE_COMMANDS)
+    assert snapshot.jobs == []
+    assert snapshot.cronjobs == []
+    assert mock_run.call_count == len(all_commands)
 
     for call_args, (filename, expected_base) in zip(
-        mock_run.call_args_list, LIVE_COMMANDS, strict=True
+        mock_run.call_args_list, all_commands, strict=True
     ):
         argv = call_args.args[0]
         kwargs = call_args.kwargs
@@ -78,6 +109,69 @@ def test_collect_live_runs_readonly_kubectl_commands_without_shell(tmp_path: Pat
 def test_collect_live_rejects_flag_like_context(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Invalid kubectl context"):
         collect_live(tmp_path, context="--kubeconfig=/etc/passwd")
+
+
+@pytest.mark.parametrize("failed_resource", ["jobs.batch", "cronjobs.batch"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(
+            subprocess.CalledProcessError(
+                1,
+                "kubectl",
+                stderr="Error from server (Forbidden): resource is forbidden at the cluster scope",
+            ),
+            id="forbidden",
+        ),
+        pytest.param(
+            subprocess.CalledProcessError(
+                1,
+                "kubectl",
+                stderr="Error from server (NotFound): the server could not find the resource",
+            ),
+            id="missing-api",
+        ),
+        pytest.param(subprocess.TimeoutExpired("kubectl", 60), id="timeout"),
+        pytest.param("{not json", id="invalid-json"),
+    ],
+)
+def test_collect_live_skips_optional_manifest_when_kubectl_fails(
+    tmp_path: Path,
+    failure: Exception | str,
+    failed_resource: str,
+) -> None:
+    def fake_run(argv: list[str], **_kwargs: object) -> MagicMock:
+        if failed_resource not in argv:
+            return _completed()
+        if isinstance(failure, Exception):
+            raise failure
+        return _completed(failure)
+
+    with patch("eks_pulse.collect.subprocess.run", side_effect=fake_run):
+        snapshot = collect_live(tmp_path, context="staging-eks")
+
+    skipped, kept = (
+        ("jobs", "cronjobs") if failed_resource == "jobs.batch" else ("cronjobs", "jobs")
+    )
+    assert getattr(snapshot, skipped) is None
+    assert not (tmp_path / f"{skipped}.json").exists()
+    assert getattr(snapshot, kept) == []
+    assert (tmp_path / f"{kept}.json").is_file()
+
+
+def test_collect_live_still_fails_when_a_required_command_fails(tmp_path: Path) -> None:
+    def fake_run(argv: list[str], **_kwargs: object) -> MagicMock:
+        raise subprocess.CalledProcessError(
+            1,
+            argv,
+            stderr="Error from server (Forbidden): pods is forbidden",
+        )
+
+    with (
+        patch("eks_pulse.collect.subprocess.run", side_effect=fake_run),
+        pytest.raises(RuntimeError, match="pods is forbidden"),
+    ):
+        collect_live(tmp_path)
 
 
 def test_cli_exit_code_2_below_min_score_and_writes_report(tmp_path: Path) -> None:
