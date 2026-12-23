@@ -5,6 +5,7 @@ from __future__ import annotations
 from eks_pulse.checks import (
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
+    check_cluster_wide_admin_role_bindings,
     check_default_service_account,
     check_host_namespaces,
     check_namespace_pod_security,
@@ -12,9 +13,11 @@ from eks_pulse.checks import (
     check_resource_limits,
     check_run_as_non_root,
     format_resource_id,
+    run_security_checks,
     sanitize_name,
     sanitize_text,
 )
+from eks_pulse.collect import ClusterSnapshot
 
 
 def _pod(
@@ -301,3 +304,96 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-034: ClusterRoleBinding to admin or edit ---
+
+
+def test_sec034_cluster_wide_admin_role_bindings_outcomes() -> None:
+    bindings = [
+        {
+            "metadata": {"name": "dev-edit"},
+            "roleRef": {"kind": "ClusterRole", "name": "edit"},
+            "subjects": [
+                {"kind": "ServiceAccount", "name": "controller", "namespace": "kube-system"},
+                {"kind": "Group", "name": "developers"},
+            ],
+        },
+        {
+            "metadata": {"name": "tenant-admin"},
+            "roleRef": {"kind": "ClusterRole", "name": "admin"},
+            "subjects": [{"kind": "ServiceAccount", "name": "deployer", "namespace": "team-a"}],
+        },
+        {
+            "metadata": {"name": "system-edit"},
+            "roleRef": {"kind": "ClusterRole", "name": "edit"},
+            "subjects": [
+                {"kind": "ServiceAccount", "name": "controller", "namespace": "kube-system"},
+                {"kind": "Group", "name": "system:masters"},
+            ],
+        },
+        {
+            "metadata": {"name": "dev-view"},
+            "roleRef": {"kind": "ClusterRole", "name": "view"},
+            "subjects": [{"kind": "Group", "name": "developers"}],
+        },
+        {
+            "metadata": {"name": "custom-admin"},
+            "roleRef": {"kind": "ClusterRole", "name": "custom-admin"},
+            "subjects": [{"kind": "Group", "name": "developers"}],
+        },
+        {
+            "metadata": {"name": "dev-cluster-admin"},
+            "roleRef": {"kind": "ClusterRole", "name": "cluster-admin"},
+            "subjects": [{"kind": "User", "name": "alice"}],
+        },
+        {
+            "metadata": {"name": "subjectless-edit"},
+            "roleRef": {"kind": "ClusterRole", "name": "edit"},
+            "subjects": [],
+        },
+    ]
+    results = check_cluster_wide_admin_role_bindings(bindings)
+    by_res = {r.resource: r for r in results}
+    assert len(results) == len(bindings)
+    assert {r.check_id for r in results} == {"SEC-034"}
+    assert {r.severity for r in results} == {"HIGH"}
+
+    dev_edit = by_res["clusterrolebinding/dev-edit"]
+    assert dev_edit.status == "FAIL"
+    assert dev_edit.detail == (
+        "ClusterRoleBinding grants 'edit' to non-system subject(s): Group:developers."
+    )
+    tenant_admin = by_res["clusterrolebinding/tenant-admin"]
+    assert tenant_admin.status == "FAIL"
+    assert tenant_admin.detail.endswith("non-system subject(s): ServiceAccount:team-a/deployer.")
+    assert by_res["clusterrolebinding/system-edit"].status == "PASS"
+    assert by_res["clusterrolebinding/dev-view"].status == "PASS"
+    assert by_res["clusterrolebinding/custom-admin"].status == "PASS"
+    assert by_res["clusterrolebinding/dev-cluster-admin"].status == "PASS"
+    assert by_res["clusterrolebinding/subjectless-edit"].status == "PASS"
+
+
+def test_run_security_checks_evaluates_sec034() -> None:
+    snapshot = ClusterSnapshot(
+        pods=[],
+        nodes=[],
+        namespaces=[],
+        cluster_role_bindings=[
+            {
+                "metadata": {"name": "dev-edit"},
+                "roleRef": {"kind": "ClusterRole", "name": "edit"},
+                "subjects": [{"kind": "Group", "name": "developers"}],
+            },
+            {
+                "metadata": {"name": "dev-view"},
+                "roleRef": {"kind": "ClusterRole", "name": "view"},
+                "subjects": [{"kind": "Group", "name": "developers"}],
+            },
+        ],
+    )
+    sec034 = [r for r in run_security_checks(snapshot) if r.check_id == "SEC-034"]
+    assert [(r.resource, r.status) for r in sec034] == [
+        ("clusterrolebinding/dev-edit", "FAIL"),
+        ("clusterrolebinding/dev-view", "PASS"),
+    ]

@@ -57,6 +57,11 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
     ),
+    "SEC-034": (
+        "security",
+        "HIGH",
+        "ClusterRoleBinding grants admin or edit to non-system subject",
+    ),
     "FIN-001": (
         "finops",
         "MEDIUM",
@@ -556,6 +561,51 @@ def check_cluster_admin_bindings(
     return results
 
 
+def check_cluster_wide_admin_role_bindings(
+    cluster_role_bindings: list[dict[str, Any]],
+) -> list[Result]:
+    """SEC-034: Flag ClusterRoleBindings granting admin or edit to non-system subjects."""
+    results: list[Result] = []
+    for binding in cluster_role_bindings:
+        meta = _as_dict(binding.get("metadata"))
+        binding_name = sanitize_name(meta.get("name"), fallback="unknown-binding")
+        resource_id = format_resource_id("clusterrolebinding", binding_name)
+
+        role_ref = _as_dict(binding.get("roleRef"))
+        role_name = role_ref.get("name") if isinstance(role_ref.get("name"), str) else ""
+        subjects = [s for s in _as_list(binding.get("subjects")) if isinstance(s, dict)]
+
+        non_system = [s for s in subjects if not _is_system_subject(s)]
+
+        if role_name in {"admin", "edit"} and non_system:
+            subject_list = ", ".join(_format_subject(s) for s in non_system)
+            results.append(
+                Result(
+                    check_id="SEC-034",
+                    severity="HIGH",
+                    resource=resource_id,
+                    status="FAIL",
+                    detail=(
+                        f"ClusterRoleBinding grants '{role_name}' to non-system "
+                        f"subject(s): {subject_list}."
+                    ),
+                    category="security",
+                )
+            )
+        else:
+            results.append(
+                Result(
+                    check_id="SEC-034",
+                    severity="HIGH",
+                    resource=resource_id,
+                    status="PASS",
+                    detail="ClusterRoleBinding does not bind admin or edit to non-system subjects.",
+                    category="security",
+                )
+            )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +617,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_cluster_wide_admin_role_bindings(snapshot.cluster_role_bindings))
     return results
