@@ -57,6 +57,11 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
     ),
+    "SEC-041": (
+        "security",
+        "HIGH",
+        "ClusterRoleBinding grants cluster-wide secret list access to non-system subject",
+    ),
     "FIN-001": (
         "finops",
         "MEDIUM",
@@ -556,6 +561,92 @@ def check_cluster_admin_bindings(
     return results
 
 
+def _includes_or_wildcard(value: Any, expected: str) -> bool:
+    """True when a PolicyRule list field contains ``expected`` or the ``*`` wildcard."""
+    return isinstance(value, list) and any(item == expected or item == "*" for item in value)
+
+
+def _rule_allows_secret_list(rule: dict[str, Any]) -> bool:
+    """True when a PolicyRule allows ``list`` on core-group secrets with no resourceNames limit."""
+    return (
+        _includes_or_wildcard(rule.get("verbs"), "list")
+        and _includes_or_wildcard(rule.get("resources"), "secrets")
+        # A wildcard apiGroup matches the core ("") group too.
+        and _includes_or_wildcard(rule.get("apiGroups"), "")
+        and not _as_list(rule.get("resourceNames"))
+    )
+
+
+def check_cluster_wide_secret_readers(
+    cluster_role_bindings: list[dict[str, Any]],
+    cluster_roles: list[dict[str, Any]],
+) -> list[Result]:
+    """SEC-041: Flag ClusterRoleBindings letting non-system subjects list secrets cluster-wide.
+
+    Skips bindings SEC-008 already reports (cluster-admin roleRef or system:masters
+    subject) and bindings whose ClusterRole is absent from the snapshot.
+    """
+    rules_by_role: dict[str, list[dict[str, Any]]] = {}
+    for role in cluster_roles:
+        role_name = _as_dict(role.get("metadata")).get("name")
+        if isinstance(role_name, str):
+            rules_by_role[role_name] = [
+                rule for rule in _as_list(role.get("rules")) if isinstance(rule, dict)
+            ]
+
+    results: list[Result] = []
+    for binding in cluster_role_bindings:
+        meta = _as_dict(binding.get("metadata"))
+        binding_name = sanitize_name(meta.get("name"), fallback="unknown-binding")
+        resource_id = format_resource_id("clusterrolebinding", binding_name)
+
+        role_ref = _as_dict(binding.get("roleRef"))
+        role_name = role_ref.get("name") if isinstance(role_ref.get("name"), str) else ""
+        subjects = [s for s in _as_list(binding.get("subjects")) if isinstance(s, dict)]
+        grants_system_masters_group = any(
+            s.get("kind") == "Group" and s.get("name") == "system:masters" for s in subjects
+        )
+
+        if role_name in {"cluster-admin", "system:masters"} or grants_system_masters_group:
+            continue
+        role_rules = rules_by_role.get(role_name)
+        if role_rules is None:
+            continue
+
+        non_system = [s for s in subjects if not _is_system_subject(s)]
+        if non_system and any(_rule_allows_secret_list(rule) for rule in role_rules):
+            subject_list = ", ".join(_format_subject(s) for s in non_system)
+            safe_role = sanitize_name(role_name, fallback="unknown-role")
+            results.append(
+                Result(
+                    check_id="SEC-041",
+                    severity="HIGH",
+                    resource=resource_id,
+                    status="FAIL",
+                    detail=(
+                        f"ClusterRoleBinding grants '{safe_role}' (cluster-wide secret list) "
+                        f"to non-system subject(s): {subject_list}."
+                    ),
+                    category="security",
+                )
+            )
+        else:
+            results.append(
+                Result(
+                    check_id="SEC-041",
+                    severity="HIGH",
+                    resource=resource_id,
+                    status="PASS",
+                    detail=(
+                        "ClusterRoleBinding does not grant cluster-wide secret list "
+                        "to non-system subjects."
+                    ),
+                    category="security",
+                )
+            )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +658,7 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(
+        check_cluster_wide_secret_readers(snapshot.cluster_role_bindings, snapshot.cluster_roles)
+    )
     return results

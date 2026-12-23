@@ -5,6 +5,7 @@ from __future__ import annotations
 from eks_pulse.checks import (
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
+    check_cluster_wide_secret_readers,
     check_default_service_account,
     check_host_namespaces,
     check_namespace_pod_security,
@@ -301,3 +302,124 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-041: ClusterRoleBinding granting cluster-wide Secret list to non-system subjects ---
+
+
+def _crb(name: str, role: str, *subjects: dict) -> dict:
+    return {
+        "metadata": {"name": name},
+        "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": role},
+        "subjects": list(subjects),
+    }
+
+
+def _role(name: str, *rules: object) -> dict:
+    return {"metadata": {"name": name}, "rules": list(rules)}
+
+
+def _group(name: str) -> dict:
+    return {"kind": "Group", "name": name}
+
+
+def _sa(namespace: str, name: str) -> dict:
+    return {"kind": "ServiceAccount", "namespace": namespace, "name": name}
+
+
+def _secret_rule(**overrides: object) -> dict:
+    rule = {"apiGroups": [""], "resources": ["secrets"], "verbs": ["get", "list", "watch"]}
+    rule.update(overrides)
+    return rule
+
+
+def test_sec041_flags_cluster_wide_secret_list_for_non_system_subjects() -> None:
+    roles = [
+        _role("secret-reader", _secret_rule()),
+        _role("multi-rule-reader", _secret_rule(resources=["pods"]), _secret_rule(verbs=["list"])),
+        _role("any-group-lister", _secret_rule(apiGroups=["*"], verbs=["watch", "list"])),
+        _role("superuser", {"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}),
+        _role("null-resource-names", _secret_rule(verbs=["list"], resourceNames=None)),
+    ]
+    bindings = [
+        _crb("dev-secret-reader", "secret-reader", _group("developers")),
+        _crb("dev-multi-rule", "multi-rule-reader", {"kind": "User", "name": "alice"}),
+        _crb("ci-any-group", "any-group-lister", _sa("ci", "pipeline")),
+        _crb("mixed-subjects", "superuser", _sa("kube-system", "controller"), _group("developers")),
+        _crb("null-resource-names", "null-resource-names", _group("developers")),
+    ]
+    results = check_cluster_wide_secret_readers(bindings, roles)
+    assert [(r.status, r.severity) for r in results] == [("FAIL", "HIGH")] * len(bindings)
+    by_res = {r.resource: r for r in results}
+    assert "'secret-reader'" in by_res["clusterrolebinding/dev-secret-reader"].detail
+    assert "Group:developers" in by_res["clusterrolebinding/dev-secret-reader"].detail
+    assert "User:alice" in by_res["clusterrolebinding/dev-multi-rule"].detail
+    assert "ServiceAccount:ci/pipeline" in by_res["clusterrolebinding/ci-any-group"].detail
+    mixed_detail = by_res["clusterrolebinding/mixed-subjects"].detail
+    assert "Group:developers" in mixed_detail
+    assert "kube-system/controller" not in mixed_detail
+
+
+def test_sec041_passes_roles_without_cluster_wide_secret_list() -> None:
+    roles = [
+        _role("pod-viewer", _secret_rule(resources=["pods"])),
+        _role("secret-getter", _secret_rule(verbs=["get", "watch"])),
+        _role("named-secret-lister", _secret_rule(verbs=["list"], resourceNames=["tls-client"])),
+        _role("apps-wildcard", {"apiGroups": ["apps"], "resources": ["*"], "verbs": ["*"]}),
+    ]
+    names = [role["metadata"]["name"] for role in roles]
+    bindings = [_crb(name, name, _group("developers")) for name in names]
+    results = check_cluster_wide_secret_readers(bindings, roles)
+    assert [(r.status, r.severity) for r in results] == [("PASS", "HIGH")] * len(bindings)
+    assert [r.resource for r in results] == [f"clusterrolebinding/{name}" for name in names]
+
+
+def test_sec041_skips_sec008_reported_and_absent_role_bindings() -> None:
+    alice = {"kind": "User", "name": "alice"}
+    roles = [
+        _role("cluster-admin", {"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}),
+        _role("secret-reader", _secret_rule()),
+    ]
+    bindings = [
+        _crb("dev-cluster-admin", "cluster-admin", alice),
+        _crb("custom-masters", "secret-reader", _group("system:masters"), alice),
+        _crb("dangling", "missing-role", alice),
+    ]
+    assert check_cluster_wide_secret_readers(bindings, roles) == []
+
+
+def test_sec041_passes_bindings_to_system_subjects_only() -> None:
+    roles = [_role("secret-reader", _secret_rule())]
+    bindings = [
+        _crb("kube-system-reader", "secret-reader", _sa("kube-system", "sync")),
+        _crb("authenticated-reader", "secret-reader", _group("system:authenticated")),
+    ]
+    results = check_cluster_wide_secret_readers(bindings, roles)
+    assert [(r.resource, r.status) for r in results] == [
+        ("clusterrolebinding/kube-system-reader", "PASS"),
+        ("clusterrolebinding/authenticated-reader", "PASS"),
+    ]
+
+
+def test_sec041_tolerates_malformed_rules_without_raising() -> None:
+    alice = {"kind": "User", "name": "alice"}
+    roles = [
+        {"metadata": None, "rules": [_secret_rule()]},
+        _role(
+            "untyped",
+            "junk",
+            None,
+            # Each malformed field must be ignored rather than match or raise.
+            _secret_rule(verbs={"list": True}),
+            _secret_rule(verbs=["get", {"list": True}]),
+            _secret_rule(resources={"secrets": 1}),
+            _secret_rule(apiGroups={"": 1}),
+        ),
+        _role("ruleless"),
+    ]
+    bindings = [_crb("dev-untyped", "untyped", alice), _crb("dev-ruleless", "ruleless", alice)]
+    results = check_cluster_wide_secret_readers(bindings, roles)
+    assert [(r.resource, r.status) for r in results] == [
+        ("clusterrolebinding/dev-untyped", "PASS"),
+        ("clusterrolebinding/dev-ruleless", "PASS"),
+    ]
