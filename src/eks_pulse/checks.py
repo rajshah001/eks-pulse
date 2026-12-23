@@ -57,6 +57,11 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
     ),
+    "SEC-020": (
+        "security",
+        "MEDIUM",
+        "Namespace has neither a ResourceQuota nor a LimitRange",
+    ),
     "FIN-001": (
         "finops",
         "MEDIUM",
@@ -556,6 +561,75 @@ def check_cluster_admin_bindings(
     return results
 
 
+def _namespaces_of(objects: list[dict[str, Any]]) -> set[str]:
+    """Collect the namespace names of namespaced objects, skipping malformed entries."""
+    namespaces: set[str] = set()
+    for item in objects:
+        namespace = _as_dict(_as_dict(item).get("metadata")).get("namespace")
+        if isinstance(namespace, str) and namespace:
+            namespaces.add(namespace)
+    return namespaces
+
+
+def check_namespace_resource_guards(
+    namespaces: list[dict[str, Any]],
+    resource_quotas: list[dict[str, Any]] | None,
+    limit_ranges: list[dict[str, Any]] | None,
+) -> list[Result]:
+    """SEC-020: Flag non-system namespaces that have neither a ResourceQuota nor a LimitRange.
+
+    ``None`` means the object list was not collected; the check then warns instead of
+    reporting every namespace as unguarded.
+    """
+    if resource_quotas is None or limit_ranges is None:
+        return [
+            Result(
+                check_id="SEC-020",
+                severity="MEDIUM",
+                resource="cluster/namespace-resource-guards",
+                status="WARN",
+                detail=(
+                    "ResourceQuota or LimitRange data was not collected (missing API, "
+                    "restricted RBAC, or an older snapshot); namespace guards were not evaluated."
+                ),
+                category="security",
+            )
+        ]
+
+    quota_namespaces = _namespaces_of(resource_quotas)
+    limit_range_namespaces = _namespaces_of(limit_ranges)
+
+    results: list[Result] = []
+    for ns in namespaces:
+        raw_name = _as_dict(ns.get("metadata")).get("name")
+        name = raw_name if isinstance(raw_name, str) else ""
+        if name in _SYSTEM_NAMESPACES:
+            continue
+        has_quota = name in quota_namespaces
+        has_limit_range = name in limit_range_namespaces
+
+        if has_quota and has_limit_range:
+            status, detail = "PASS", "Namespace defines ResourceQuota and LimitRange guards."
+        elif has_quota:
+            status, detail = "PASS", "Namespace defines a ResourceQuota but no LimitRange."
+        elif has_limit_range:
+            status, detail = "PASS", "Namespace defines a LimitRange but no ResourceQuota."
+        else:
+            status, detail = "FAIL", "Namespace defines neither a ResourceQuota nor a LimitRange."
+
+        results.append(
+            Result(
+                check_id="SEC-020",
+                severity="MEDIUM",
+                resource=format_resource_id("namespace", name, fallback="unknown-namespace"),
+                status=status,
+                detail=detail,
+                category="security",
+            )
+        )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +641,11 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(
+        check_namespace_resource_guards(
+            snapshot.namespaces,
+            snapshot.resource_quotas,
+            snapshot.limit_ranges,
+        )
+    )
     return results
