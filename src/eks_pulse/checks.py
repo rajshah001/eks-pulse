@@ -57,6 +57,11 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
     ),
+    "SEC-029": (
+        "security",
+        "MEDIUM",
+        "Ingress has no spec.tls (client traffic reaches the load balancer in cleartext)",
+    ),
     "FIN-001": (
         "finops",
         "MEDIUM",
@@ -556,6 +561,58 @@ def check_cluster_admin_bindings(
     return results
 
 
+def _ingress_tls_finding(spec: dict[str, Any]) -> tuple[Status, str]:
+    """Return (status, detail) for an Ingress spec (a tls[] entry with no hosts covers all)."""
+    tls_entries = [entry for entry in _as_list(spec.get("tls")) if isinstance(entry, dict)]
+    if not tls_entries:
+        return (
+            "FAIL",
+            "Ingress defines no spec.tls (client traffic reaches the load balancer in cleartext).",
+        )
+
+    tls_hosts: set[str] = set()
+    for entry in tls_entries:
+        hosts = [host for host in _as_list(entry.get("hosts")) if isinstance(host, str)]
+        if not hosts:
+            return "PASS", "Ingress spec.tls covers every rule host."
+        tls_hosts.update(hosts)
+
+    uncovered: list[str] = []
+    for rule in _as_list(spec.get("rules")):
+        host = _as_dict(rule).get("host")
+        if isinstance(host, str) and host and host not in tls_hosts and host not in uncovered:
+            uncovered.append(host)
+
+    if uncovered:
+        host_list = ", ".join(sanitize_text(host) for host in uncovered)
+        return "WARN", f"Ingress rule host(s) appear in no spec.tls[].hosts entry: {host_list}."
+    return "PASS", "Ingress spec.tls covers every rule host."
+
+
+def check_ingress_tls(ingresses: list[dict[str, Any]] | None) -> list[Result]:
+    """SEC-029: Flag Ingress objects with no spec.tls (FAIL) or uncovered rule hosts (WARN)."""
+    if ingresses is None:
+        return []
+
+    results: list[Result] = []
+    for ingress in ingresses:
+        meta = _as_dict(ingress.get("metadata"))
+        namespace = sanitize_name(meta.get("namespace"), fallback="default")
+        name = sanitize_name(meta.get("name"), fallback="unknown-ingress")
+        status, detail = _ingress_tls_finding(_as_dict(ingress.get("spec")))
+        results.append(
+            Result(
+                check_id="SEC-029",
+                severity="MEDIUM",
+                resource=format_resource_id(namespace, name),
+                status=status,
+                detail=detail,
+                category="security",
+            )
+        )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +624,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_ingress_tls(snapshot.ingresses))
     return results

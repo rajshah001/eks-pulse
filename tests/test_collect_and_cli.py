@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -17,6 +18,7 @@ from eks_pulse.finops import run_finops_checks
 from eks_pulse.score import compute_score
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "small-cluster"
+INGRESSES_FIXTURE = Path(__file__).parent / "fixtures" / "ingresses.json"
 runner = CliRunner()
 
 
@@ -46,6 +48,29 @@ def test_collect_dir_allows_missing_optional_ec2_file(tmp_path: Path) -> None:
     snapshot = collect_dir(tmp_path)
     assert snapshot.ec2_instances is None
     assert snapshot.pods == []
+
+
+def test_collect_dir_loads_optional_ingresses_file(tmp_path: Path) -> None:
+    empty_list = json.dumps({"apiVersion": "v1", "kind": "List", "items": []})
+    for filename, _ in LIVE_COMMANDS:
+        (tmp_path / filename).write_text(empty_list, encoding="utf-8")
+
+    assert collect_dir(tmp_path).ingresses is None
+
+    shutil.copyfile(INGRESSES_FIXTURE, tmp_path / "ingresses.json")
+    snapshot = collect_dir(tmp_path)
+    assert snapshot.ingresses is not None
+    assert len(snapshot.ingresses) == 4
+    assert [(r.check_id, r.resource, r.status) for r in run_security_checks(snapshot)] == [
+        ("SEC-029", "payments/web-tls-pass", "PASS"),
+        ("SEC-029", "payments/shop-default-cert-pass", "PASS"),
+        ("SEC-029", "legacy/api-partial-warn", "WARN"),
+        ("SEC-029", "legacy/web-cleartext-fail", "FAIL"),
+    ]
+
+    (tmp_path / "ingresses.json").write_text('{"items": "not-a-list"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="'items' must be a JSON array"):
+        collect_dir(tmp_path)
 
 
 def test_collect_live_runs_readonly_kubectl_commands_without_shell(tmp_path: Path) -> None:
