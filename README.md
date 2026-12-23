@@ -114,11 +114,18 @@ Exact commands executed by `collect_live()` (each saved as raw JSON):
 2. `kubectl get nodes -o json` -> `nodes.json`
 3. `kubectl get namespaces -o json` -> `namespaces.json`
 4. `kubectl get clusterrolebindings -o json` -> `clusterrolebindings.json`
+5. `kubectl get services -A -o json` -> `services.json`
 
 To include EC2 Spot share scoring in an offline snapshot directory, save AWS EC2 inventory alongside those files as `ec2_instances.json`:
 
 ```bash
 aws ec2 describe-instances --output json > snapshot-dir/ec2_instances.json
+```
+
+To include the `SEC-028` public LoadBalancer check, save the Services list as `services.json`:
+
+```bash
+kubectl get services -A -o json > snapshot-dir/services.json
 ```
 
 Note: live cluster execution is verified in the test suite only by mocking `subprocess.run`; it has not been run against a live EKS cluster during build verification.
@@ -137,6 +144,7 @@ Each check result is weighted by severity (`CRITICAL=4`, `HIGH=3`, `MEDIUM=2`, `
 | `SEC-006` | Security | `MEDIUM` | Pod uses the `default` ServiceAccount without `automountServiceAccountToken: false` |
 | `SEC-007` | Security | `MEDIUM` | Namespace is missing the `pod-security.kubernetes.io/enforce` label (`WARN` if set to `privileged`) |
 | `SEC-008` | Security | `CRITICAL` | `ClusterRoleBinding` grants `cluster-admin` or `system:masters` to a non-system subject |
+| `SEC-028` | Security | `MEDIUM` | `LoadBalancer` Service has no `service.beta.kubernetes.io/aws-load-balancer-scheme: internal` annotation and no `spec.loadBalancerSourceRanges` that restricts access (`0.0.0.0/0` and `::/0` do not count; other Service types are skipped) |
 | `FIN-001` | FinOps | `MEDIUM` | No node carries a `karpenter.sh/nodepool` label when `--expect-karpenter` is enabled |
 | `FIN-002` | FinOps | `MEDIUM` | Active EC2 Spot instance share is below the `60%` threshold (when `ec2_instances.json` is provided) |
 | `FIN-003` | FinOps | `HIGH` | Node requested CPU or memory exceeds `90%` of `status.allocatable` |
@@ -145,11 +153,13 @@ Each check result is weighted by severity (`CRITICAL=4`, `HIGH=3`, `MEDIUM=2`, `
 ## Limits
 
 - **Static posture only**: `eks-pulse` evaluates point-in-time manifest snapshots. It does not observe runtime behavior, network traffic, audit logs, or admission controller decisions.
-- **No Kubernetes API-server calls**: `eks-pulse` does not embed a Kubernetes client library or talk to the API server directly; `--live` only invokes the four read-only `kubectl get` commands listed above.
+- **No Kubernetes API-server calls**: `eks-pulse` does not embed a Kubernetes client library or talk to the API server directly; `--live` only invokes the five read-only `kubectl get` commands listed above.
 - **No vulnerability scanning**: `eks-pulse` does not inspect container images, OS packages, SBOMs, or CVE databases.
 - **Kubelet data comes from the Node object**: kubelet version skew and allocatable capacity are read from `Node.status.nodeInfo.kubeletVersion` and `Node.status.allocatable`, not queried from kubelet endpoints.
 - **Requests-based right-sizing hints**: node CPU and memory percentages compare active pod `resources.requests` against node `status.allocatable`, not real-time utilization metrics from Metrics Server or Prometheus.
 - **Optional EC2 Spot data**: Spot share is only evaluated when an `ec2_instances.json` file from `aws ec2 describe-instances --output json` is present in `--input-dir`.
+- **Optional Services data**: `SEC-028` is only evaluated when a `services.json` file from `kubectl get services -A -o json` is present in `--input-dir`; snapshots without it still load.
+- **Manifest-only LoadBalancer exposure**: `SEC-028` reads only the `aws-load-balancer-scheme` annotation and `spec.loadBalancerSourceRanges`. It cannot see the AWS Load Balancer Controller's default scheme (`internal` unless the controller is configured otherwise), the legacy `service.beta.kubernetes.io/aws-load-balancer-internal` annotation, or managed prefix lists, so a Service that relies on them is still flagged.
 
 ## License
 

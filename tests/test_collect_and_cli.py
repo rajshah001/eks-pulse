@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -26,6 +27,7 @@ def test_collect_dir_loads_small_cluster_fixture() -> None:
     assert len(snapshot.nodes) == 2
     assert len(snapshot.namespaces) == 2
     assert len(snapshot.cluster_role_bindings) == 2
+    assert len(snapshot.services) == 2
     assert snapshot.ec2_instances is not None
     assert len(snapshot.ec2_instances) == 2
 
@@ -48,6 +50,23 @@ def test_collect_dir_allows_missing_optional_ec2_file(tmp_path: Path) -> None:
     assert snapshot.pods == []
 
 
+def test_collect_dir_allows_missing_optional_services_file(tmp_path: Path) -> None:
+    snapshot_dir = shutil.copytree(FIXTURE_DIR, tmp_path / "snapshot")
+    (snapshot_dir / "services.json").unlink()
+
+    snapshot = collect_dir(snapshot_dir)
+    assert snapshot.services is None
+    assert len(snapshot.pods) == 2
+
+
+def test_collect_dir_rejects_malformed_services_file(tmp_path: Path) -> None:
+    snapshot_dir = shutil.copytree(FIXTURE_DIR, tmp_path / "snapshot")
+    (snapshot_dir / "services.json").write_text('{"items": "not-a-list"}', encoding="utf-8")
+
+    with pytest.raises(ValueError, match="'items' must be a JSON array"):
+        collect_dir(snapshot_dir)
+
+
 def test_collect_live_runs_readonly_kubectl_commands_without_shell(tmp_path: Path) -> None:
     empty_list = json.dumps({"apiVersion": "v1", "kind": "List", "items": []})
     fake_completed = MagicMock(spec=subprocess.CompletedProcess)
@@ -59,7 +78,9 @@ def test_collect_live_runs_readonly_kubectl_commands_without_shell(tmp_path: Pat
         snapshot = collect_live(tmp_path, context="staging-eks")
 
     assert snapshot.pods == []
+    assert snapshot.services == []
     assert mock_run.call_count == len(LIVE_COMMANDS)
+    assert ("services.json", ("kubectl", "get", "services", "-A", "-o", "json")) in LIVE_COMMANDS
 
     for call_args, (filename, expected_base) in zip(
         mock_run.call_args_list, LIVE_COMMANDS, strict=True
@@ -160,6 +181,54 @@ def test_cli_json_and_table_formats() -> None:
     assert table_res.stdout.count("eks-pulse Overall Score:") == 1
     assert "Category Summary" in table_res.stdout
     assert "Node Inventory" in table_res.stdout
+
+
+def test_cli_reports_sec028_for_load_balancer_services(tmp_path: Path) -> None:
+    scheme = "service.beta.kubernetes.io/aws-load-balancer-scheme"
+    snapshot_dir = shutil.copytree(FIXTURE_DIR, tmp_path / "snapshot")
+    (snapshot_dir / "services.json").write_text(
+        json.dumps(
+            {
+                "apiVersion": "v1",
+                "kind": "List",
+                "items": [
+                    {
+                        "metadata": {
+                            "name": "web-public",
+                            "namespace": "legacy",
+                            "annotations": {scheme: "internet-facing"},
+                        },
+                        "spec": {"type": "LoadBalancer"},
+                    },
+                    {
+                        "metadata": {
+                            "name": "api-internal",
+                            "namespace": "payments",
+                            "annotations": {scheme: "internal"},
+                        },
+                        "spec": {"type": "LoadBalancer"},
+                    },
+                    {
+                        "metadata": {"name": "api", "namespace": "payments"},
+                        "spec": {"type": "ClusterIP"},
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    res = runner.invoke(
+        app,
+        ["scan", "--input-dir", str(snapshot_dir), "--format", "json", "--min-score", "0"],
+    )
+    assert res.exit_code == 0
+    sec028 = {
+        item["resource"]: item["status"]
+        for item in json.loads(res.stdout)["results"]
+        if item["check_id"] == "SEC-028"
+    }
+    assert sec028 == {"service/legacy/web-public": "FAIL", "service/payments/api-internal": "PASS"}
 
 
 def test_end_to_end_html_contains_overall_score_and_all_fail_resources(tmp_path: Path) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _SYSTEM_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease"})
 _ENFORCE_LABEL = "pod-security.kubernetes.io/enforce"
 _VALID_SAFE_PSA_LEVELS = frozenset({"baseline", "restricted"})
+_AWS_LB_SCHEME_ANNOTATION = "service.beta.kubernetes.io/aws-load-balancer-scheme"
 
 
 @dataclass(frozen=True)
@@ -56,6 +58,11 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "security",
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
+    ),
+    "SEC-028": (
+        "security",
+        "MEDIUM",
+        "LoadBalancer Service is not marked internal or source-restricted",
     ),
     "FIN-001": (
         "finops",
@@ -556,6 +563,65 @@ def check_cluster_admin_bindings(
     return results
 
 
+def _restricts_access(raw_ranges: Any) -> bool:
+    """True when loadBalancerSourceRanges holds valid CIDRs that exclude some addresses."""
+    networks = []
+    for value in _as_list(raw_ranges):
+        if not isinstance(value, str):
+            continue
+        try:
+            networks.append(ipaddress.ip_network(value.strip(), strict=False))
+        except ValueError:
+            continue
+
+    for version in (4, 6):
+        same_family = (network for network in networks if network.version == version)
+        if any(network.prefixlen == 0 for network in ipaddress.collapse_addresses(same_family)):
+            return False
+    return bool(networks)
+
+
+def check_public_load_balancer_services(
+    services: list[dict[str, Any]] | None,
+) -> list[Result]:
+    """SEC-028: Flag LoadBalancer Services that are neither internal nor source-restricted."""
+    results: list[Result] = []
+    for service in services or []:
+        spec = _as_dict(service.get("spec"))
+        if spec.get("type") != "LoadBalancer":
+            continue
+
+        meta = _as_dict(service.get("metadata"))
+        namespace = sanitize_name(meta.get("namespace"), fallback="default")
+        name = sanitize_name(meta.get("name"), fallback="unknown-service")
+        annotations = _as_dict(meta.get("annotations"))
+
+        if annotations.get(_AWS_LB_SCHEME_ANNOTATION) == "internal":
+            status: Status = "PASS"
+            detail = "LoadBalancer Service scheme is internal (aws-load-balancer-scheme=internal)."
+        elif _restricts_access(spec.get("loadBalancerSourceRanges")):
+            status = "PASS"
+            detail = "LoadBalancer Service restricts access with spec.loadBalancerSourceRanges."
+        else:
+            status = "FAIL"
+            detail = (
+                "LoadBalancer Service is not marked internal and "
+                "spec.loadBalancerSourceRanges does not restrict access."
+            )
+
+        results.append(
+            Result(
+                check_id="SEC-028",
+                severity="MEDIUM",
+                resource=format_resource_id("service", namespace, name),
+                status=status,
+                detail=detail,
+                category="security",
+            )
+        )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +633,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_public_load_balancer_services(snapshot.services))
     return results
