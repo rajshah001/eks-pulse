@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from eks_pulse.checks import (
+    CHECK_DESCRIPTIONS,
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
     check_default_service_account,
     check_host_namespaces,
     check_namespace_pod_security,
+    check_namespace_resource_guards,
     check_privileged_containers,
     check_resource_limits,
     check_run_as_non_root,
@@ -301,3 +303,86 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-020: Namespace ResourceQuota / LimitRange guards ---
+
+
+def _guard(kind: str, name: str, namespace: str) -> dict:
+    return {"apiVersion": "v1", "kind": kind, "metadata": {"name": name, "namespace": namespace}}
+
+
+def test_sec020_catalog_entry_is_wired_into_security_checks() -> None:
+    assert CHECK_DESCRIPTIONS["SEC-020"] == (
+        "security",
+        "MEDIUM",
+        "Namespace has neither a ResourceQuota nor a LimitRange",
+    )
+
+
+def test_sec020_namespace_resource_guards_pass_fail_and_exempts_system_namespaces() -> None:
+    namespaces = [
+        {"metadata": {"name": name}}
+        for name in (
+            "payments",
+            "quota-only",
+            "limit-range-only",
+            "legacy",
+            "default",
+            "kube-system",
+            "kube-public",
+            "kube-node-lease",
+        )
+    ]
+    resource_quotas = [
+        _guard("ResourceQuota", "payments-quota", "payments"),
+        _guard("ResourceQuota", "quota-only", "quota-only"),
+    ]
+    limit_ranges = [
+        _guard("LimitRange", "payments-limits", "payments"),
+        _guard("LimitRange", "limit-range-only", "limit-range-only"),
+    ]
+    results = check_namespace_resource_guards(namespaces, resource_quotas, limit_ranges)
+    by_res = {r.resource: r for r in results}
+
+    assert sorted(by_res) == [
+        "namespace/default",
+        "namespace/legacy",
+        "namespace/limit-range-only",
+        "namespace/payments",
+        "namespace/quota-only",
+    ]
+    assert by_res["namespace/payments"].status == "PASS"
+    assert by_res["namespace/quota-only"].status == "PASS"
+    assert by_res["namespace/limit-range-only"].status == "PASS"
+    assert by_res["namespace/legacy"].status == "FAIL"
+    assert by_res["namespace/default"].status == "FAIL"
+    assert all(
+        r.check_id == "SEC-020"
+        and r.severity == "MEDIUM"
+        and r.category == "security"
+        and r.status in {"PASS", "FAIL"}
+        for r in results
+    )
+
+
+def test_sec020_ignores_malformed_or_unattributed_guard_objects() -> None:
+    namespaces = [{"metadata": {"name": "legacy"}}]
+    unattributed = [_guard("ResourceQuota", "orphan", ""), {"metadata": {}}, "garbage"]
+    results = check_namespace_resource_guards(namespaces, unattributed, [])
+    assert [(r.resource, r.status) for r in results] == [("namespace/legacy", "FAIL")]
+
+
+def test_sec020_warns_instead_of_failing_when_guard_data_was_not_collected() -> None:
+    namespaces = [{"metadata": {"name": "legacy"}}]
+    for resource_quotas, limit_ranges in ((None, None), ([], None), (None, [])):
+        results = check_namespace_resource_guards(namespaces, resource_quotas, limit_ranges)
+        assert [(r.check_id, r.resource, r.status) for r in results] == [
+            ("SEC-020", "cluster/namespace-resource-guards", "WARN")
+        ]
+        assert results[0].severity == "MEDIUM"
+        assert results[0].category == "security"
+
+    # Empty collected lists are real data: an unguarded namespace still fails.
+    assert check_namespace_resource_guards(namespaces, [], [])[0].status == "FAIL"
+    assert check_namespace_resource_guards([], [], []) == []

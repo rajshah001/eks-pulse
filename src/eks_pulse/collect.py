@@ -23,7 +23,12 @@ LIVE_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "clusterrolebindings.json",
         ("kubectl", "get", "clusterrolebindings", "-o", "json"),
     ),
+    ("resourcequotas.json", ("kubectl", "get", "resourcequotas", "-A", "-o", "json")),
+    ("limitranges.json", ("kubectl", "get", "limitranges", "-A", "-o", "json")),
 )
+
+# Manifests a cluster may not expose (missing API or RBAC); collected when possible.
+OPTIONAL_MANIFESTS: frozenset[str] = frozenset({"resourcequotas.json", "limitranges.json"})
 
 EC2_FILENAME = "ec2_instances.json"
 
@@ -32,12 +37,17 @@ _VALID_CONTEXT_RE = re.compile(r"^[A-Za-z0-9._:/@-]+$")
 
 @dataclass(frozen=True)
 class ClusterSnapshot:
-    """Parsed Kubernetes manifests and optional EC2 instance inventory."""
+    """Parsed Kubernetes manifests and optional EC2 instance inventory.
+
+    ``resource_quotas`` and ``limit_ranges`` are ``None`` when they were not collected.
+    """
 
     pods: list[dict[str, Any]]
     nodes: list[dict[str, Any]]
     namespaces: list[dict[str, Any]]
     cluster_role_bindings: list[dict[str, Any]]
+    resource_quotas: list[dict[str, Any]] | None = None
+    limit_ranges: list[dict[str, Any]] | None = None
     ec2_instances: list[dict[str, Any]] | None = None
 
 
@@ -122,6 +132,8 @@ def collect_dir(path: str | Path) -> ClusterSnapshot:
     for filename, _ in LIVE_COMMANDS:
         file_path = directory / filename
         if not file_path.is_file():
+            if filename in OPTIONAL_MANIFESTS:
+                continue
             raise FileNotFoundError(f"Missing required manifest file: {file_path}")
         data = _load_json_file(file_path)
         manifests[filename] = _parse_k8s_list(data, file_path)
@@ -137,6 +149,8 @@ def collect_dir(path: str | Path) -> ClusterSnapshot:
         nodes=manifests["nodes.json"],
         namespaces=manifests["namespaces.json"],
         cluster_role_bindings=manifests["clusterrolebindings.json"],
+        resource_quotas=manifests.get("resourcequotas.json"),
+        limit_ranges=manifests.get("limitranges.json"),
         ec2_instances=ec2_instances,
     )
 
@@ -185,6 +199,10 @@ def collect_live(
             raise RuntimeError("kubectl executable not found on PATH") from exc
         except subprocess.CalledProcessError as exc:
             stderr = (exc.stderr or "").strip()
+            if filename in OPTIONAL_MANIFESTS:
+                # Not collected; drop a file from an earlier run so it is not read as fresh.
+                (destination / filename).unlink(missing_ok=True)
+                continue
             raise RuntimeError(
                 f"Command {' '.join(argv)} failed (exit {exc.returncode}): {stderr}"
             ) from exc

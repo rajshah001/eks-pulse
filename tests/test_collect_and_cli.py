@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -12,12 +13,32 @@ from typer.testing import CliRunner
 
 from eks_pulse.checks import run_security_checks
 from eks_pulse.cli import app
-from eks_pulse.collect import LIVE_COMMANDS, collect_dir, collect_live
+from eks_pulse.collect import LIVE_COMMANDS, OPTIONAL_MANIFESTS, collect_dir, collect_live
 from eks_pulse.finops import run_finops_checks
 from eks_pulse.score import compute_score
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "small-cluster"
 runner = CliRunner()
+_EMPTY_LIST = json.dumps({"apiVersion": "v1", "kind": "List", "items": []})
+
+
+def _fake_kubectl(failing: set[str]) -> object:
+    """Stand in for subprocess.run; fail (exit 1) for the named resource types."""
+
+    def run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
+        if argv[2] in failing:
+            raise subprocess.CalledProcessError(1, argv, stderr="Error from server (Forbidden)")
+        return subprocess.CompletedProcess(argv, 0, stdout=_EMPTY_LIST, stderr="")
+
+    return run
+
+
+def _copy_required_manifests(target: Path) -> Path:
+    """Copy the fixture without the optional manifests into an empty directory."""
+    for filename, _ in LIVE_COMMANDS:
+        if filename not in OPTIONAL_MANIFESTS:
+            shutil.copy(FIXTURE_DIR / filename, target / filename)
+    return target
 
 
 def test_collect_dir_loads_small_cluster_fixture() -> None:
@@ -26,6 +47,8 @@ def test_collect_dir_loads_small_cluster_fixture() -> None:
     assert len(snapshot.nodes) == 2
     assert len(snapshot.namespaces) == 2
     assert len(snapshot.cluster_role_bindings) == 2
+    assert len(snapshot.resource_quotas) == 1
+    assert len(snapshot.limit_ranges) == 1
     assert snapshot.ec2_instances is not None
     assert len(snapshot.ec2_instances) == 2
 
@@ -78,6 +101,102 @@ def test_collect_live_runs_readonly_kubectl_commands_without_shell(tmp_path: Pat
 def test_collect_live_rejects_flag_like_context(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Invalid kubectl context"):
         collect_live(tmp_path, context="--kubeconfig=/etc/passwd")
+
+
+def test_live_commands_collect_resource_quotas_and_limit_ranges_in_all_namespaces() -> None:
+    commands = dict(LIVE_COMMANDS)
+    assert commands["resourcequotas.json"] == (
+        "kubectl",
+        "get",
+        "resourcequotas",
+        "-A",
+        "-o",
+        "json",
+    )
+    assert commands["limitranges.json"] == ("kubectl", "get", "limitranges", "-A", "-o", "json")
+    assert {"resourcequotas.json", "limitranges.json"} == OPTIONAL_MANIFESTS
+
+
+def test_collect_dir_tolerates_missing_optional_manifests(tmp_path: Path) -> None:
+    snapshot = collect_dir(_copy_required_manifests(tmp_path))
+
+    assert snapshot.namespaces == collect_dir(FIXTURE_DIR).namespaces
+    assert snapshot.resource_quotas is None
+    assert snapshot.limit_ranges is None
+
+    # The core manifests stay mandatory.
+    (tmp_path / "namespaces.json").unlink()
+    with pytest.raises(FileNotFoundError, match="Missing required manifest file"):
+        collect_dir(tmp_path)
+
+
+def test_collect_live_tolerates_missing_optional_api_but_not_required_failures(
+    tmp_path: Path,
+) -> None:
+    stale = json.dumps({"items": [{"metadata": {"name": "old", "namespace": "stale"}}]})
+    (tmp_path / "resourcequotas.json").write_text(stale, encoding="utf-8")
+
+    with patch(
+        "eks_pulse.collect.subprocess.run",
+        side_effect=_fake_kubectl({"resourcequotas", "limitranges"}),
+    ):
+        snapshot = collect_live(tmp_path, context="staging-eks")
+
+    assert snapshot.namespaces == []
+    assert snapshot.resource_quotas is None
+    assert snapshot.limit_ranges is None
+    # A result from an earlier run must not survive a failed re-collection.
+    assert not (tmp_path / "resourcequotas.json").exists()
+    assert not (tmp_path / "limitranges.json").exists()
+    assert (tmp_path / "namespaces.json").is_file()
+
+    with (
+        patch("eks_pulse.collect.subprocess.run", side_effect=_fake_kubectl({"namespaces"})),
+        pytest.raises(RuntimeError, match="kubectl get namespaces -o json failed \\(exit 1\\)"),
+    ):
+        collect_live(tmp_path)
+
+
+def test_run_security_checks_wires_sec020_from_the_fixture() -> None:
+    snapshot = collect_dir(FIXTURE_DIR)
+    sec020 = {r.resource: r for r in run_security_checks(snapshot) if r.check_id == "SEC-020"}
+    assert {name: r.status for name, r in sec020.items()} == {
+        "namespace/payments": "PASS",
+        "namespace/legacy": "FAIL",
+    }
+
+
+def test_cli_reports_sec020_and_downgrades_to_warn_without_guard_manifests(
+    tmp_path: Path,
+) -> None:
+    def sec020_from(input_dir: Path) -> set[tuple[str, str]]:
+        res = runner.invoke(
+            app,
+            ["scan", "--input-dir", str(input_dir), "--format", "json", "--min-score", "0"],
+        )
+        assert res.exit_code == 0
+        return {
+            (r["resource"], r["status"])
+            for r in json.loads(res.stdout)["results"]
+            if r["check_id"] == "SEC-020"
+        }
+
+    assert sec020_from(FIXTURE_DIR) == {
+        ("namespace/payments", "PASS"),
+        ("namespace/legacy", "FAIL"),
+    }
+
+    # No ResourceQuota/LimitRange data: never claim namespaces are unguarded.
+    assert sec020_from(_copy_required_manifests(tmp_path)) == {
+        ("cluster/namespace-resource-guards", "WARN"),
+    }
+
+    table_res = runner.invoke(
+        app, ["scan", "--input-dir", str(FIXTURE_DIR), "--format", "table", "--min-score", "0"]
+    )
+    assert table_res.exit_code == 0
+    assert "SEC-020" in table_res.stdout
+    assert "namespace/legacy" in table_res.stdout
 
 
 def test_cli_exit_code_2_below_min_score_and_writes_report(tmp_path: Path) -> None:
