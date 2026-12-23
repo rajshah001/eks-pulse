@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
-from eks_pulse.checks import Result
-from eks_pulse.render import render_html, render_json
+import html
+import json
+
+from eks_pulse.checks import CHECK_DESCRIPTIONS, Result, run_security_checks
+from eks_pulse.collect import ClusterSnapshot
+from eks_pulse.render import render_html, render_json, render_table
 from eks_pulse.score import compute_score
 
 
@@ -112,3 +116,57 @@ def test_render_json_structure() -> None:
     payload = render_json(results, summary, min_score=80.0)
     assert '"overall_score": 100.0' in payload
     assert '"gate_passed": true' in payload
+
+
+def test_sec038_is_scored_and_reported_like_sec007() -> None:
+    snapshot = ClusterSnapshot(
+        pods=[
+            {
+                "metadata": {"name": "shadow", "namespace": "prod"},
+                "spec": {"hostAliases": [{"ip": "10.0.0.1", "hostnames": ["kubernetes.default"]}]},
+            },
+            {"metadata": {"name": "clean", "namespace": "prod"}, "spec": {}},
+        ],
+        nodes=[],
+        # The unlabeled namespace gives SEC-007 a failing row to compare against.
+        namespaces=[{"metadata": {"name": "prod"}}],
+        cluster_role_bindings=[],
+    )
+    results = run_security_checks(snapshot)
+    summary = compute_score(results)
+
+    sec038 = [r for r in results if r.check_id == "SEC-038"]
+    assert [(r.resource, r.status) for r in sec038] == [
+        ("prod/shadow", "FAIL"),
+        ("prod/clean", "PASS"),
+    ]
+    assert CHECK_DESCRIPTIONS["SEC-038"][:2] == ("security", "MEDIUM")
+    assert all((r.category, r.severity) == CHECK_DESCRIPTIONS["SEC-038"][:2] for r in sec038)
+    assert compute_score(sec038).categories["security"].score == 50.0
+
+    def check_row(check_id: str, passed: int, failed: int) -> str:
+        return (
+            f'<td class="mono">{check_id}</td>'
+            f"<td>{html.escape(CHECK_DESCRIPTIONS[check_id][2])}</td>"
+            '<td><span class="badge sev-medium">MEDIUM</span></td>'
+            f'<td class="num">{passed}</td><td class="num">0</td><td class="num">{failed}</td>'
+            '<td><span class="badge status-fail">FAIL</span></td>'
+        )
+
+    doc = render_html(results, summary)
+    assert check_row("SEC-007", 0, 1) in doc
+    assert check_row("SEC-038", 1, 1) in doc
+    assert (
+        '<td class="mono">SEC-038</td><td class="mono">prod/shadow</td>'
+        "<td>Pod defines spec.hostAliases: kubernetes.default.</td>"
+    ) in doc
+
+    payload = json.loads(render_json(results, summary))
+    assert [r["resource"] for r in payload["results"] if r["check_id"] == "SEC-038"] == [
+        "prod/shadow",
+        "prod/clean",
+    ]
+
+    table = render_table(results, summary)
+    assert "SEC-038" in table
+    assert "kubernetes.default" in table

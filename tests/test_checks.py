@@ -6,6 +6,7 @@ from eks_pulse.checks import (
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
     check_default_service_account,
+    check_host_aliases,
     check_host_namespaces,
     check_namespace_pod_security,
     check_privileged_containers,
@@ -301,3 +302,75 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-038: spec.hostAliases ---
+
+
+def test_sec038_host_aliases_both_outcomes() -> None:
+    pods = [
+        _pod("clean"),
+        _pod("clean-empty", spec={"hostAliases": []}),
+        _pod(
+            "shadow",
+            spec={
+                "hostAliases": [
+                    {
+                        "ip": "10.0.0.1",
+                        "hostnames": ["kubernetes.default", "kubernetes.default.svc"],
+                    },
+                    {"ip": "10.0.0.2", "hostnames": ["example.internal"]},
+                    # Dual-stack entry for the same name: listed once.
+                    {"ip": "fd00::1", "hostnames": ["kubernetes.default"]},
+                ]
+            },
+        ),
+    ]
+    results = check_host_aliases(pods)
+    by_res = {r.resource: r for r in results}
+    assert by_res["prod/clean"].status == "PASS"
+    assert by_res["prod/clean-empty"].status == "PASS"
+    assert by_res["prod/shadow"].check_id == "SEC-038"
+    assert by_res["prod/shadow"].severity == "MEDIUM"
+    assert by_res["prod/shadow"].category == "security"
+    assert by_res["prod/shadow"].status == "FAIL"
+    assert by_res["prod/shadow"].detail == (
+        "Pod defines spec.hostAliases: "
+        "kubernetes.default, kubernetes.default.svc, example.internal."
+    )
+
+
+def test_sec038_host_aliases_skips_system_and_terminal_pods() -> None:
+    shadowing = {"hostAliases": [{"ip": "10.0.0.1", "hostnames": ["kubernetes.default"]}]}
+    pods = [
+        _pod("cni", namespace="kube-system", spec=shadowing),
+        {**_pod("job-done", spec=shadowing), "status": {"phase": "Succeeded"}},
+        {**_pod("job-failed", spec=shadowing), "status": {"phase": "Failed"}},
+        {**_pod("pending", spec=shadowing), "status": {"phase": "Pending"}},
+        _pod("clean"),
+    ]
+    results = check_host_aliases(pods)
+    assert [(r.resource, r.status) for r in results] == [
+        ("prod/pending", "FAIL"),
+        ("prod/clean", "PASS"),
+    ]
+
+
+def test_sec038_host_aliases_tolerates_malformed_input_and_sanitizes_hostnames() -> None:
+    pods = [
+        _pod("not-a-list", spec={"hostAliases": "10.0.0.1 kubernetes.default"}),
+        _pod("no-hostnames", spec={"hostAliases": ["10.0.0.1", {"ip": "10.0.0.1"}]}),
+        _pod(
+            "hostile",
+            spec={
+                "hostAliases": [{"ip": "10.0.0.1", "hostnames": ["kubernetes\x1b[31m.default\n"]}]
+            },
+        ),
+    ]
+    results = check_host_aliases(pods)
+    by_res = {r.resource: r for r in results}
+    assert by_res["prod/not-a-list"].status == "PASS"
+    assert by_res["prod/no-hostnames"].status == "FAIL"
+    assert by_res["prod/no-hostnames"].detail == "Pod defines spec.hostAliases with no hostnames."
+    assert by_res["prod/hostile"].status == "FAIL"
+    assert by_res["prod/hostile"].detail == "Pod defines spec.hostAliases: kubernetes.default."
