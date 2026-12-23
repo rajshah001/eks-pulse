@@ -2,19 +2,27 @@
 
 from __future__ import annotations
 
+import re
+
 from eks_pulse.checks import (
+    CHECK_DESCRIPTIONS,
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
     check_default_service_account,
     check_host_namespaces,
+    check_host_process,
     check_namespace_pod_security,
     check_privileged_containers,
     check_resource_limits,
     check_run_as_non_root,
     format_resource_id,
+    run_security_checks,
     sanitize_name,
     sanitize_text,
 )
+from eks_pulse.collect import ClusterSnapshot
+from eks_pulse.render import render_table
+from eks_pulse.score import compute_score
 
 
 def _pod(
@@ -108,6 +116,119 @@ def test_sec002_host_namespaces_both_outcomes() -> None:
     assert by_res["prod/bad-pid-ipc"].status == "FAIL"
     assert "hostPID" in by_res["prod/bad-pid-ipc"].detail
     assert "hostIPC" in by_res["prod/bad-pid-ipc"].detail
+
+
+# --- SEC-021: Windows HostProcess containers ---
+
+
+def _host_process(value: bool) -> dict:
+    return {"windowsOptions": {"hostProcess": value}}
+
+
+def test_sec021_host_process_true_false_and_absent() -> None:
+    pods = [
+        _pod("absent", spec={"containers": [{"name": "app"}]}),
+        _pod("explicit-false", spec={"securityContext": _host_process(False)}),
+        _pod(
+            "host-process",
+            spec={
+                "hostNetwork": True,
+                "os": {"name": "windows"},
+                "securityContext": _host_process(True),
+            },
+        ),
+    ]
+    results = check_host_process(pods)
+    by_res = {r.resource: r for r in results}
+    assert by_res["prod/absent"].status == "PASS"
+    assert by_res["prod/explicit-false"].status == "PASS"
+    assert by_res["prod/host-process"].status == "FAIL"
+    assert by_res["prod/host-process"].severity == "HIGH"
+    assert "hostProcess" in by_res["prod/host-process"].detail
+
+
+def test_sec021_host_process_flags_linux_pods_and_container_level() -> None:
+    pods = [
+        # Pod Security gives no OS exemption: hostProcess=true fails on Linux pods too.
+        _pod(
+            "linux-host-process",
+            spec={
+                "os": {"name": "linux"},
+                "nodeSelector": {"kubernetes.io/os": "linux"},
+                "securityContext": _host_process(True),
+            },
+        ),
+        _pod(
+            "container-level",
+            spec={
+                "containers": [
+                    {"name": "app"},
+                    {"name": "agent", "securityContext": _host_process(True)},
+                ],
+                "initContainers": [{"name": "setup", "securityContext": _host_process(True)}],
+            },
+        ),
+        # A false container value does not cancel a true pod-level value.
+        _pod(
+            "pod-true-container-false",
+            spec={
+                "securityContext": _host_process(True),
+                "containers": [{"name": "app", "securityContext": _host_process(False)}],
+            },
+        ),
+    ]
+    results = check_host_process(pods)
+    by_res = {r.resource: r for r in results}
+    assert by_res["prod/linux-host-process"].status == "FAIL"
+    assert by_res["prod/container-level"].status == "FAIL"
+    assert "agent" in by_res["prod/container-level"].detail
+    assert "init:setup" in by_res["prod/container-level"].detail
+    assert by_res["prod/pod-true-container-false"].status == "FAIL"
+
+
+def test_sec021_registered_and_wired_into_run_security_checks() -> None:
+    assert CHECK_DESCRIPTIONS["SEC-021"][:2] == ("security", "HIGH")
+
+    snapshot = ClusterSnapshot(
+        pods=[_pod("clean"), _pod("host-process", spec={"securityContext": _host_process(True)})],
+        nodes=[],
+        namespaces=[],
+        cluster_role_bindings=[],
+    )
+    sec021 = [r for r in run_security_checks(snapshot) if r.check_id == "SEC-021"]
+    assert [(r.resource, r.status) for r in sec021] == [
+        ("prod/clean", "PASS"),
+        ("prod/host-process", "FAIL"),
+    ]
+
+
+def test_sec021_fail_detail_is_fully_visible_in_table_output() -> None:
+    # A real HostProcess pod also fails the per-container checks, whose long resource IDs
+    # narrow the Detail column and ellipsize any token wider than it.
+    snapshot = ClusterSnapshot(
+        pods=[
+            _pod(
+                "rescheduler",
+                namespace="kube-system",
+                spec={
+                    "hostNetwork": True,
+                    "securityContext": _host_process(True),
+                    "containers": [{"name": "rescheduler"}],
+                },
+            )
+        ],
+        nodes=[],
+        namespaces=[],
+        cluster_role_bindings=[],
+    )
+    results = run_security_checks(snapshot)
+    table = render_table(results, compute_score(results))
+
+    rows = re.split(r"(?m)^(?=│ (?:FAIL|WARN) )", table)
+    row = next(chunk for chunk in rows if "SEC-021" in chunk)
+    assert "…" not in row
+    assert "hostProcess=true" in row
+    assert "securityContext.windowsOptions" in row
 
 
 # --- SEC-003: runAsNonRoot / non-zero runAsUser ---
