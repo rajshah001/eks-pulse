@@ -29,8 +29,8 @@ echo exit=$?
 Actual output from running `.venv/bin/eks-pulse scan --input-dir tests/fixtures/small-cluster --output /tmp/eks-pulse-report.html`:
 
 ```text
-Overall score: 48.3% (10 PASS, 0 WARN, 11 FAIL)
-Security: 50.0% | FinOps: 41.7%
+Overall score: 53.1% (12 PASS, 0 WARN, 11 FAIL)
+Security: 55.8% | FinOps: 41.7%
 Wrote html scorecard to /tmp/eks-pulse-report.html
 exit=2
 ```
@@ -38,12 +38,12 @@ exit=2
 Actual output from running `.venv/bin/eks-pulse scan --input-dir tests/fixtures/small-cluster --format table`:
 
 ```text
-eks-pulse Overall Score: 48.3% (10 PASS, 0 WARN, 11 FAIL) | Gate (80%): FAIL
+eks-pulse Overall Score: 53.1% (12 PASS, 0 WARN, 11 FAIL) | Gate (80%): FAIL
                 Category Summary
 ┏━━━━━━━━━━┳━━━━━━━┳━━━━━━┳━━━━━━┳━━━━━━┳━━━━━━━┓
 ┃ Category ┃ Score ┃ Pass ┃ Warn ┃ Fail ┃ Total ┃
 ┡━━━━━━━━━━╇━━━━━━━╇━━━━━━╇━━━━━━╇━━━━━━╇━━━━━━━┩
-│ Security │ 50.0% │    8 │    0 │    8 │    16 │
+│ Security │ 55.8% │   10 │    0 │    8 │    18 │
 │ FinOps   │ 41.7% │    2 │    0 │    3 │     5 │
 └──────────┴───────┴──────┴──────┴──────┴───────┘
                                                 Node Inventory
@@ -137,16 +137,33 @@ Each check result is weighted by severity (`CRITICAL=4`, `HIGH=3`, `MEDIUM=2`, `
 | `SEC-006` | Security | `MEDIUM` | Pod uses the `default` ServiceAccount without `automountServiceAccountToken: false` |
 | `SEC-007` | Security | `MEDIUM` | Namespace is missing the `pod-security.kubernetes.io/enforce` label (`WARN` if set to `privileged`) |
 | `SEC-008` | Security | `CRITICAL` | `ClusterRoleBinding` grants `cluster-admin` or `system:masters` to a non-system subject |
+| `SEC-033` | Security | `HIGH` | `ClusterRoleBinding` grants a control-plane role (`system:kube-controller-manager`, `system:kube-scheduler`, `system:node`, `system:node-proxier`) to a non-system subject |
 | `FIN-001` | FinOps | `MEDIUM` | No node carries a `karpenter.sh/nodepool` label when `--expect-karpenter` is enabled |
 | `FIN-002` | FinOps | `MEDIUM` | Active EC2 Spot instance share is below the `60%` threshold (when `ec2_instances.json` is provided) |
 | `FIN-003` | FinOps | `HIGH` | Node requested CPU or memory exceeds `90%` of `status.allocatable` |
 | `FIN-004` | FinOps | `MEDIUM` | Node kubelet minor version lags the newest node in the cluster |
+
+### Control-plane roles (`SEC-033`)
+
+`SEC-008` and `SEC-033` treat a subject as non-system unless it is a `User` or `Group` whose name starts with `system:`, or a `ServiceAccount` in `kube-system`, `kube-public`, or `kube-node-lease`. `SEC-033` fails a binding whose `roleRef.name` is one of the roles below and lists only the non-system subjects in the finding.
+
+The key rules each role grants, as defined in upstream Kubernetes `plugin/pkg/auth/authorizer/rbac/bootstrappolicy/policy.go` (verified against `master` and release branches 1.29, 1.34, and 1.36):
+
+| Role | Key rules |
+| --- | --- |
+| `system:kube-controller-manager` | `list`/`watch` every resource in every API group; `get`/`create`/`update`/`delete` Secrets; `get`/`create`/`update` ServiceAccounts; `create` `serviceaccounts/token` for any ServiceAccount |
+| `system:kube-scheduler` | `delete` Pods; `create` pod bindings; `update`/`patch` pod status; read Nodes, Pods, and other scheduling inputs |
+| `system:node` | `get`/`list`/`watch` Secrets and ConfigMaps; `delete` Pods; `update`/`patch` Nodes; `create` `serviceaccounts/token` |
+| `system:node-proxier` | `list`/`watch` Services, Endpoints, and EndpointSlices; `get`/`list`/`watch` Nodes |
+
+Upstream binds `system:kube-controller-manager`, `system:kube-scheduler`, and `system:node-proxier` only to the `system:kube-controller-manager`, `system:kube-scheduler`, and `system:kube-proxy` users respectively, and ships the `system:node` binding with no subjects. The per-node limits on `system:node` are enforced by the Node authorizer and the NodeRestriction admission plugin, which apply only to kubelet identities (`system:nodes` group, `system:node:<nodeName>` user), so any other subject bound to the role holds the rules unrestricted.
 
 ## Limits
 
 - **Static posture only**: `eks-pulse` evaluates point-in-time manifest snapshots. It does not observe runtime behavior, network traffic, audit logs, or admission controller decisions.
 - **No Kubernetes API-server calls**: `eks-pulse` does not embed a Kubernetes client library or talk to the API server directly; `--live` only invokes the four read-only `kubectl get` commands listed above.
 - **No vulnerability scanning**: `eks-pulse` does not inspect container images, OS packages, SBOMs, or CVE databases.
+- **Name-based role matching**: `SEC-008` and `SEC-033` match on `roleRef.name` only. They do not detect a ClusterRole that pulls those roles in through `aggregationRule`, because `clusterroles` are not collected.
 - **Kubelet data comes from the Node object**: kubelet version skew and allocatable capacity are read from `Node.status.nodeInfo.kubeletVersion` and `Node.status.allocatable`, not queried from kubelet endpoints.
 - **Requests-based right-sizing hints**: node CPU and memory percentages compare active pod `resources.requests` against node `status.allocatable`, not real-time utilization metrics from Metrics Server or Prometheus.
 - **Optional EC2 Spot data**: Spot share is only evaluated when an `ec2_instances.json` file from `aws ec2 describe-instances --output json` is present in `--input-dir`.
