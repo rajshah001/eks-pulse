@@ -22,7 +22,7 @@ runner = CliRunner()
 
 def test_collect_dir_loads_small_cluster_fixture() -> None:
     snapshot = collect_dir(FIXTURE_DIR)
-    assert len(snapshot.pods) == 2
+    assert len(snapshot.pods) == 3
     assert len(snapshot.nodes) == 2
     assert len(snapshot.namespaces) == 2
     assert len(snapshot.cluster_role_bindings) == 2
@@ -160,6 +160,27 @@ def test_cli_json_and_table_formats() -> None:
     assert table_res.stdout.count("eks-pulse Overall Score:") == 1
     assert "Category Summary" in table_res.stdout
     assert "Node Inventory" in table_res.stdout
+
+
+def test_cli_reports_sec037_with_failing_pod_name() -> None:
+    json_res = runner.invoke(
+        app,
+        ["scan", "--input-dir", str(FIXTURE_DIR), "--format", "json", "--min-score", "0"],
+    )
+    assert json_res.exit_code == 0
+    results = json.loads(json_res.stdout)["results"]
+    sec037_fails = [r for r in results if r["check_id"] == "SEC-037" and r["status"] == "FAIL"]
+    assert [r["resource"] for r in sec037_fails] == ["payments/log-agent-wildcard"]
+
+    table_res = runner.invoke(
+        app,
+        ["scan", "--input-dir", str(FIXTURE_DIR), "--format", "table", "--min-score", "0"],
+    )
+    assert table_res.exit_code == 0
+    assert any(
+        "SEC-037" in line and "payments/log-agent-wildcard" in line
+        for line in table_res.stdout.splitlines()
+    )
 
 
 def test_end_to_end_html_contains_overall_score_and_all_fail_resources(tmp_path: Path) -> None:

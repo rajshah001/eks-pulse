@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from eks_pulse.checks import (
+    CHECK_DESCRIPTIONS,
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
     check_default_service_account,
@@ -11,6 +12,7 @@ from eks_pulse.checks import (
     check_privileged_containers,
     check_resource_limits,
     check_run_as_non_root,
+    check_wildcard_tolerations,
     format_resource_id,
     sanitize_name,
     sanitize_text,
@@ -301,3 +303,74 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-037: wildcard tolerations (empty key + operator: Exists) ---
+
+
+def test_sec037_wildcard_tolerations_both_outcomes() -> None:
+    wildcard_forms = [
+        [{"operator": "Exists"}],
+        [{"key": "", "operator": "Exists"}],
+        [{"key": None, "operator": "Exists"}],
+        [{"key": "", "operator": "Exists", "effect": "NoSchedule"}],
+        [{"operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 300}],
+        # Several wildcard tolerations still yield a single FAIL per pod.
+        [
+            {"operator": "Exists"},
+            {"key": "node.kubernetes.io/not-ready", "operator": "Exists"},
+            {"key": "", "operator": "Exists"},
+        ],
+    ]
+    pods = [
+        _pod(f"wildcard-{idx}", spec={"tolerations": tolerations})
+        for idx, tolerations in enumerate(wildcard_forms)
+    ]
+    pods += [
+        _pod("none", spec={}),
+        _pod(
+            "keyed",
+            spec={
+                "tolerations": [
+                    {"key": "dedicated", "operator": "Exists"},
+                    {"key": "dedicated", "operator": "Equal", "value": "gpu"},
+                    {"key": "node.kubernetes.io/not-ready", "effect": "NoExecute"},
+                ]
+            },
+        ),
+        # The API server rejects an empty key with any operator other than Exists.
+        _pod("empty-key-equal", spec={"tolerations": [{}, {"key": "", "operator": "Equal"}]}),
+        _pod("malformed-entries", spec={"tolerations": [None, "Exists", 7]}),
+        _pod("not-a-list", spec={"tolerations": {"operator": "Exists"}}),
+        _pod("null-tolerations", spec={"tolerations": None}),
+    ]
+    results = check_wildcard_tolerations(pods)
+    by_res = {r.resource: r for r in results}
+
+    assert len(results) == len(pods)
+    assert {r.check_id for r in results} == {"SEC-037"}
+    for idx in range(len(wildcard_forms)):
+        assert by_res[f"prod/wildcard-{idx}"].status == "FAIL"
+    fail = by_res["prod/wildcard-0"]
+    assert (fail.category, fail.severity) == CHECK_DESCRIPTIONS["SEC-037"][:2]
+    assert "operator: Exists" in fail.detail
+
+    for name in (
+        "none",
+        "keyed",
+        "empty-key-equal",
+        "malformed-entries",
+        "not-a-list",
+        "null-tolerations",
+    ):
+        assert by_res[f"prod/{name}"].status == "PASS"
+
+
+def test_sec037_wildcard_tolerations_skip_system_namespaces() -> None:
+    spec = {"tolerations": [{"operator": "Exists"}]}
+    system_namespaces = ("kube-system", "kube-public", "kube-node-lease")
+    pods = [_pod("daemon", namespace=ns, spec=spec) for ns in (*system_namespaces, "default")]
+
+    results = check_wildcard_tolerations(pods)
+
+    assert [(r.resource, r.status) for r in results] == [("default/daemon", "FAIL")]

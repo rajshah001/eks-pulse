@@ -29,8 +29,8 @@ echo exit=$?
 Actual output from running `.venv/bin/eks-pulse scan --input-dir tests/fixtures/small-cluster --output /tmp/eks-pulse-report.html`:
 
 ```text
-Overall score: 48.3% (10 PASS, 0 WARN, 11 FAIL)
-Security: 50.0% | FinOps: 41.7%
+Overall score: 60.5% (18 PASS, 0 WARN, 12 FAIL)
+Security: 63.8% | FinOps: 41.7%
 Wrote html scorecard to /tmp/eks-pulse-report.html
 exit=2
 ```
@@ -38,25 +38,25 @@ exit=2
 Actual output from running `.venv/bin/eks-pulse scan --input-dir tests/fixtures/small-cluster --format table`:
 
 ```text
-eks-pulse Overall Score: 48.3% (10 PASS, 0 WARN, 11 FAIL) | Gate (80%): FAIL
+eks-pulse Overall Score: 60.5% (18 PASS, 0 WARN, 12 FAIL) | Gate (80%): FAIL
                 Category Summary
 ┏━━━━━━━━━━┳━━━━━━━┳━━━━━━┳━━━━━━┳━━━━━━┳━━━━━━━┓
 ┃ Category ┃ Score ┃ Pass ┃ Warn ┃ Fail ┃ Total ┃
 ┡━━━━━━━━━━╇━━━━━━━╇━━━━━━╇━━━━━━╇━━━━━━╇━━━━━━━┩
-│ Security │ 50.0% │    8 │    0 │    8 │    16 │
+│ Security │ 63.8% │   16 │    0 │    9 │    25 │
 │ FinOps   │ 41.7% │    2 │    0 │    3 │     5 │
 └──────────┴───────┴──────┴──────┴──────┴───────┘
                                                 Node Inventory
 ┏━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━┳━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━┳━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━┓
 ┃ Node                  ┃ Instance  ┃ NodePool  ┃ Kubelet             ┃ CPU % ┃ Mem % ┃ Hint                 ┃
 ┡━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━╇━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━╇━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━┩
-│ ip-10-0-1-10.ec2.int… │ m6i.large │ general   │ v1.31.2-eks-0000001 │ 25.0% │ 25.0% │ balanced             │
+│ ip-10-0-1-10.ec2.int… │ m6i.large │ general   │ v1.31.2-eks-0000001 │ 30.0% │ 28.1% │ balanced             │
 │ ip-10-0-2-20.ec2.int… │ m5.large  │ unmanaged │ v1.29.4-eks-0000001 │ 95.0% │ 92.8% │ overcommitted        │
 │                       │           │           │                     │       │       │ (>90%); scale out or │
 │                       │           │           │                     │       │       │ use larger instance  │
 └───────────────────────┴───────────┴───────────┴─────────────────────┴───────┴───────┴──────────────────────┘
 EC2 Spot Share: 50.0% (1/2 active instances)
-                                                Findings (11)
+                                                Findings (12)
 ┏━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
 ┃ Status ┃ Severity ┃ Check   ┃ Resource                              ┃ Detail                               ┃
 ┡━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┩
@@ -88,6 +88,9 @@ EC2 Spot Share: 50.0% (1/2 active instances)
 │ FAIL   │ MEDIUM   │ SEC-007 │ namespace/legacy                      │ Namespace is missing the             │
 │        │          │         │                                       │ pod-security.kubernetes.io/enforce   │
 │        │          │         │                                       │ label.                               │
+│ FAIL   │ MEDIUM   │ SEC-037 │ payments/log-agent-wildcard           │ Pod has a toleration with an empty   │
+│        │          │         │                                       │ key and operator: Exists, matching   │
+│        │          │         │                                       │ every taint.                         │
 └────────┴──────────┴─────────┴───────────────────────────────────────┴──────────────────────────────────────┘
 exit=2
 ```
@@ -137,6 +140,7 @@ Each check result is weighted by severity (`CRITICAL=4`, `HIGH=3`, `MEDIUM=2`, `
 | `SEC-006` | Security | `MEDIUM` | Pod uses the `default` ServiceAccount without `automountServiceAccountToken: false` |
 | `SEC-007` | Security | `MEDIUM` | Namespace is missing the `pod-security.kubernetes.io/enforce` label (`WARN` if set to `privileged`) |
 | `SEC-008` | Security | `CRITICAL` | `ClusterRoleBinding` grants `cluster-admin` or `system:masters` to a non-system subject |
+| `SEC-037` | Security | `MEDIUM` | Pod has a toleration with an empty or missing `key` and `operator: Exists`, which matches every taint (`effect` and `tolerationSeconds` are ignored; pods in `kube-system`, `kube-public`, and `kube-node-lease` are not evaluated) |
 | `FIN-001` | FinOps | `MEDIUM` | No node carries a `karpenter.sh/nodepool` label when `--expect-karpenter` is enabled |
 | `FIN-002` | FinOps | `MEDIUM` | Active EC2 Spot instance share is below the `60%` threshold (when `ec2_instances.json` is provided) |
 | `FIN-003` | FinOps | `HIGH` | Node requested CPU or memory exceeds `90%` of `status.allocatable` |
