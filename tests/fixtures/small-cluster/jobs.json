@@ -1,0 +1,48 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "apiVersion": "batch/v1",
+      "kind": "Job",
+      "metadata": {
+        "name": "db-migrate-fail",
+        "namespace": "legacy"
+      },
+      "spec": {
+        "template": {
+          "spec": {
+            "restartPolicy": "Never",
+            "containers": [
+              {
+                "name": "migrate",
+                "image": "example.invalid/db-migrate:0.1.0"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "apiVersion": "batch/v1",
+      "kind": "Job",
+      "metadata": {
+        "name": "coredns-reload",
+        "namespace": "kube-system"
+      },
+      "spec": {
+        "template": {
+          "spec": {
+            "restartPolicy": "Never",
+            "containers": [
+              {
+                "name": "reload",
+                "image": "example.invalid/coredns-reload:0.1.0"
+              }
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

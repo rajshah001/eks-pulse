@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 from eks_pulse.checks import (
+    CHECK_DESCRIPTIONS,
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
     check_default_service_account,
     check_host_namespaces,
+    check_job_ttl_after_finished,
     check_namespace_pod_security,
     check_privileged_containers,
     check_resource_limits,
     check_run_as_non_root,
     format_resource_id,
+    run_security_checks,
     sanitize_name,
     sanitize_text,
 )
+from eks_pulse.collect import ClusterSnapshot
 
 
 def _pod(
@@ -26,6 +30,23 @@ def _pod(
         "metadata": {"name": name, "namespace": namespace},
         "spec": spec or {},
     }
+
+
+_UNSET = object()
+
+
+def _workload(
+    kind: str,
+    name: str,
+    namespace: str = "prod",
+    ttl: object = _UNSET,
+) -> dict:
+    """Build a minimal Job or CronJob, omitting ttlSecondsAfterFinished when unset."""
+    job_spec: dict = {"template": {"spec": {"restartPolicy": "Never", "containers": []}}}
+    if ttl is not _UNSET:
+        job_spec["ttlSecondsAfterFinished"] = ttl
+    spec = {"jobTemplate": {"spec": job_spec}} if kind == "CronJob" else job_spec
+    return {"kind": kind, "metadata": {"name": name, "namespace": namespace}, "spec": spec}
 
 
 # --- Name sanitizing helpers ---
@@ -301,3 +322,112 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-039: Job/CronJob ttlSecondsAfterFinished ---
+
+
+def test_sec039_job_ttl_flags_only_violations_outside_system_namespaces() -> None:
+    jobs = [
+        _workload("Job", "migrate-unset"),
+        _workload("Job", "migrate-zero", ttl=0),
+        _workload("Job", "migrate-negative", ttl=-5),
+        _workload("Job", "migrate-bool", ttl=True),
+        _workload("Job", "migrate-string", ttl="300"),
+        _workload("Job", "migrate-ok", ttl=300),
+        _workload("Job", "system-unset", namespace="kube-system"),
+        _workload("Job", "system-zero", namespace="kube-public", ttl=0),
+        _workload("Job", "system-ok", namespace="kube-node-lease", ttl=60),
+    ]
+    cronjobs = [
+        _workload("CronJob", "cleanup-unset"),
+        _workload("CronJob", "cleanup-zero", ttl=0),
+        _workload("CronJob", "cleanup-ok", ttl=3600),
+        _workload("CronJob", "system-unset", namespace="kube-system"),
+    ]
+    results = check_job_ttl_after_finished(jobs, cronjobs)
+
+    assert [(r.check_id, r.resource) for r in results] == [
+        ("SEC-039", "job/prod/migrate-unset"),
+        ("SEC-039", "job/prod/migrate-zero"),
+        ("SEC-039", "job/prod/migrate-negative"),
+        ("SEC-039", "job/prod/migrate-bool"),
+        ("SEC-039", "job/prod/migrate-string"),
+        ("SEC-039", "cronjob/prod/cleanup-unset"),
+        ("SEC-039", "cronjob/prod/cleanup-zero"),
+    ]
+    assert all(
+        r.status == "FAIL" and r.severity == "MEDIUM" and r.category == "security" for r in results
+    )
+
+    by_res = {r.resource: r for r in results}
+    assert by_res["job/prod/migrate-unset"].detail == (
+        "Job does not set spec.ttlSecondsAfterFinished."
+    )
+    assert by_res["cronjob/prod/cleanup-unset"].detail == (
+        "CronJob does not set spec.jobTemplate.spec.ttlSecondsAfterFinished."
+    )
+    assert "=0;" in by_res["job/prod/migrate-zero"].detail
+    assert "=300;" in by_res["job/prod/migrate-string"].detail
+
+
+def test_sec039_job_ttl_ignores_value_inside_pod_spec() -> None:
+    # ttlSecondsAfterFinished belongs to the Job spec next to the pod template;
+    # a PodSpec (template.spec) has no such field, so a value placed there is not honored.
+    jobs = [_workload("Job", "wrong-level")]
+    cronjobs = [_workload("CronJob", "wrong-level")]
+    for item in (*jobs, *cronjobs):
+        job_spec = item["spec"]
+        if "jobTemplate" in job_spec:
+            job_spec = job_spec["jobTemplate"]["spec"]
+        job_spec["template"]["spec"]["ttlSecondsAfterFinished"] = 300
+
+    assert [r.resource for r in check_job_ttl_after_finished(jobs, cronjobs)] == [
+        "job/prod/wrong-level",
+        "cronjob/prod/wrong-level",
+    ]
+
+
+def test_sec039_job_ttl_never_fails_on_missing_manifests() -> None:
+    violating_job = [_workload("Job", "migrate-unset")]
+    violating_cronjob = [_workload("CronJob", "cleanup-unset")]
+
+    assert check_job_ttl_after_finished(None, None) == []
+    assert check_job_ttl_after_finished([], []) == []
+    assert [r.resource for r in check_job_ttl_after_finished(violating_job, None)] == [
+        "job/prod/migrate-unset"
+    ]
+    assert [r.resource for r in check_job_ttl_after_finished(None, violating_cronjob)] == [
+        "cronjob/prod/cleanup-unset"
+    ]
+
+
+def test_sec039_job_ttl_sanitizes_namespace_and_name() -> None:
+    jobs = [_workload("Job", "bad\nname", namespace="tea\nm")]
+    nameless_cronjob = [{"kind": "CronJob", "spec": {}}]
+    results = check_job_ttl_after_finished(jobs, nameless_cronjob)
+    assert [r.resource for r in results] == [
+        "job/tea_m/bad_name",
+        "cronjob/default/unknown-cronjob",
+    ]
+
+
+def test_sec039_is_registered_in_catalog_and_run_security_checks() -> None:
+    category, severity, _description = CHECK_DESCRIPTIONS["SEC-039"]
+    assert (category, severity) == ("security", "MEDIUM")
+
+    snapshot = ClusterSnapshot(
+        pods=[],
+        nodes=[],
+        namespaces=[],
+        cluster_role_bindings=[],
+        jobs=[_workload("Job", "migrate-unset"), _workload("Job", "migrate-ok", ttl=300)],
+        cronjobs=[_workload("CronJob", "cleanup-ok", ttl=3600)],
+    )
+    sec039 = [r for r in run_security_checks(snapshot) if r.check_id == "SEC-039"]
+    assert [r.resource for r in sec039] == ["job/prod/migrate-unset"]
+
+    without_job_manifests = ClusterSnapshot(
+        pods=[], nodes=[], namespaces=[], cluster_role_bindings=[]
+    )
+    assert not [r for r in run_security_checks(without_job_manifests) if r.check_id == "SEC-039"]

@@ -40,6 +40,8 @@ def test_collect_dir_loads_small_cluster_fixture() -> None:
     assert len(snapshot.cluster_role_bindings) == 2
     assert snapshot.ec2_instances is not None
     assert len(snapshot.ec2_instances) == 2
+    assert len(snapshot.jobs) == 2
+    assert len(snapshot.cronjobs) == 2
 
 
 def test_collect_dir_errors_on_missing_dir_or_missing_manifest(tmp_path: Path) -> None:
@@ -104,6 +106,15 @@ def test_collect_live_runs_readonly_kubectl_commands_without_shell(tmp_path: Pat
         assert kwargs.get("shell") is False
         assert kwargs.get("check") is True
         assert (tmp_path / filename).is_file()
+
+
+def test_collect_live_fetches_jobs_and_cronjobs_cluster_wide(tmp_path: Path) -> None:
+    with patch("eks_pulse.collect.subprocess.run", return_value=_completed()) as mock_run:
+        collect_live(tmp_path)
+
+    argvs = [call.args[0] for call in mock_run.call_args_list]
+    assert ["kubectl", "get", "jobs.batch", "-A", "-o", "json"] in argvs
+    assert ["kubectl", "get", "cronjobs.batch", "-A", "-o", "json"] in argvs
 
 
 def test_collect_live_rejects_flag_like_context(tmp_path: Path) -> None:
@@ -256,6 +267,28 @@ def test_cli_json_and_table_formats() -> None:
     assert "Node Inventory" in table_res.stdout
 
 
+def test_cli_reports_sec039_for_violating_jobs_and_cronjobs_only() -> None:
+    json_res = runner.invoke(
+        app,
+        ["scan", "--input-dir", str(FIXTURE_DIR), "--format", "json", "--min-score", "0"],
+    )
+    assert json_res.exit_code == 0
+    sec039 = [r for r in json.loads(json_res.stdout)["results"] if r["check_id"] == "SEC-039"]
+    assert [(r["resource"], r["status"], r["severity"], r["category"]) for r in sec039] == [
+        ("job/legacy/db-migrate-fail", "FAIL", "MEDIUM", "security"),
+        ("cronjob/legacy/log-rotate-fail", "FAIL", "MEDIUM", "security"),
+    ]
+
+    table_res = runner.invoke(
+        app,
+        ["scan", "--input-dir", str(FIXTURE_DIR), "--format", "table", "--min-score", "0"],
+    )
+    assert table_res.exit_code == 0
+    assert table_res.stdout.count("SEC-039") == 2
+    assert "report-sync-clean" not in table_res.stdout
+    assert "coredns-reload" not in table_res.stdout
+
+
 def test_end_to_end_html_contains_overall_score_and_all_fail_resources(tmp_path: Path) -> None:
     snapshot = collect_dir(FIXTURE_DIR)
     expected_results = [
@@ -287,6 +320,7 @@ def test_end_to_end_html_contains_overall_score_and_all_fail_resources(tmp_path:
     assert f"{expected_score.overall_score:.1f}%" in html_text
     for resource_id in fail_resources:
         assert resource_id in html_text
+    assert html_text.count("SEC-039") == 3
     assert "<script" not in html_text.lower()
     assert "<link" not in html_text.lower()
     assert "http://" not in html_text.lower()

@@ -57,6 +57,7 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
     ),
+    "SEC-039": ("security", "MEDIUM", "Job or CronJob missing ttlSecondsAfterFinished"),
     "FIN-001": (
         "finops",
         "MEDIUM",
@@ -556,6 +557,56 @@ def check_cluster_admin_bindings(
     return results
 
 
+def check_job_ttl_after_finished(
+    jobs: list[dict[str, Any]] | None,
+    cronjobs: list[dict[str, Any]] | None,
+) -> list[Result]:
+    """SEC-039: Flag Jobs and CronJobs outside system namespaces without ttlSecondsAfterFinished.
+
+    Without it, pods of finished Jobs are never cleaned up and can exhaust the
+    namespace pod quota. A manifest that was not collected (``None``) is skipped
+    rather than treated as a failure.
+    """
+    results: list[Result] = []
+    # ttlSecondsAfterFinished is a JobSpec field; a CronJob nests that spec under jobTemplate.spec.
+    for kind, items, job_spec_path in (
+        ("Job", jobs, "spec"),
+        ("CronJob", cronjobs, "spec.jobTemplate.spec"),
+    ):
+        for item in items or []:
+            meta = _as_dict(item.get("metadata"))
+            namespace = sanitize_name(meta.get("namespace"), fallback="default")
+            if namespace in _SYSTEM_NAMESPACES:
+                continue
+            name = sanitize_name(meta.get("name"), fallback=f"unknown-{kind.lower()}")
+
+            job_spec: dict[str, Any] = item
+            for key in job_spec_path.split("."):
+                job_spec = _as_dict(job_spec.get(key))
+            ttl = job_spec.get("ttlSecondsAfterFinished")
+            if isinstance(ttl, int) and not isinstance(ttl, bool) and ttl >= 1:
+                continue
+
+            ttl_path = f"{job_spec_path}.ttlSecondsAfterFinished"
+            detail = (
+                f"{kind} does not set {ttl_path}."
+                if ttl is None
+                else f"{kind} sets {ttl_path}={sanitize_name(str(ttl))}; "
+                "expected an integer of at least 1."
+            )
+            results.append(
+                Result(
+                    check_id="SEC-039",
+                    severity="MEDIUM",
+                    resource=format_resource_id(kind.lower(), namespace, name),
+                    status="FAIL",
+                    detail=detail,
+                    category="security",
+                )
+            )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +618,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_job_ttl_after_finished(snapshot.jobs, snapshot.cronjobs))
     return results
