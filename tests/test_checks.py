@@ -260,6 +260,35 @@ def test_sec007_namespace_pod_security_pass_warn_fail() -> None:
     assert by_res["namespace/legacy"].status == "FAIL"
 
 
+def test_sec007_mixed_case_psa_levels_warn_instead_of_pass() -> None:
+    levels = {
+        "lower-baseline": "baseline",
+        "lower-restricted": "restricted",
+        "capital-baseline": "Baseline",
+        "capital-restricted": "Restricted",
+        "upper-restricted": "RESTRICTED",
+        "capital-privileged": "Privileged",
+    }
+    namespaces = [
+        {"metadata": {"name": name, "labels": {"pod-security.kubernetes.io/enforce": level}}}
+        for name, level in levels.items()
+    ]
+    by_res = {r.resource: r for r in check_namespace_pod_security(namespaces)}
+
+    for name in ("lower-baseline", "lower-restricted"):
+        assert by_res[f"namespace/{name}"].status == "PASS"
+    for name in (
+        "capital-baseline",
+        "capital-restricted",
+        "upper-restricted",
+        "capital-privileged",
+    ):
+        result = by_res[f"namespace/{name}"]
+        assert result.status == "WARN"
+        assert f"'{levels[name]}'" in result.detail
+        assert "case-sensitive" in result.detail
+
+
 # --- SEC-008: ClusterRoleBinding to cluster-admin or system:masters ---
 
 

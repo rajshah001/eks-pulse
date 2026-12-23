@@ -427,7 +427,7 @@ def check_namespace_pod_security(namespaces: list[dict[str, Any]]) -> list[Resul
             )
             continue
 
-        enforce = sanitize_name(enforce_raw.strip().lower(), fallback="invalid")
+        enforce = enforce_raw.strip()
         if enforce in _VALID_SAFE_PSA_LEVELS:
             results.append(
                 Result(
@@ -451,13 +451,17 @@ def check_namespace_pod_security(namespaces: list[dict[str, Any]]) -> list[Resul
                 )
             )
         else:
+            safe_value = sanitize_name(enforce, fallback="invalid")
             results.append(
                 Result(
                     check_id="SEC-007",
                     severity="MEDIUM",
                     resource=resource_id,
                     status="WARN",
-                    detail=f"Namespace has unrecognized {_ENFORCE_LABEL} value '{enforce}'.",
+                    detail=(
+                        f"Namespace has unrecognized {_ENFORCE_LABEL} value '{safe_value}'. "
+                        "Pod Security level names are case-sensitive."
+                    ),
                     category="security",
                 )
             )
