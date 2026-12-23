@@ -29,8 +29,8 @@ echo exit=$?
 Actual output from running `.venv/bin/eks-pulse scan --input-dir tests/fixtures/small-cluster --output /tmp/eks-pulse-report.html`:
 
 ```text
-Overall score: 53.1% (12 PASS, 0 WARN, 11 FAIL)
-Security: 55.8% | FinOps: 41.7%
+Overall score: 48.4% (11 PASS, 0 WARN, 12 FAIL)
+Security: 50.0% | FinOps: 41.7%
 Wrote html scorecard to /tmp/eks-pulse-report.html
 exit=2
 ```
@@ -38,12 +38,12 @@ exit=2
 Actual output from running `.venv/bin/eks-pulse scan --input-dir tests/fixtures/small-cluster --format table`:
 
 ```text
-eks-pulse Overall Score: 53.1% (12 PASS, 0 WARN, 11 FAIL) | Gate (80%): FAIL
+eks-pulse Overall Score: 48.4% (11 PASS, 0 WARN, 12 FAIL) | Gate (80%): FAIL
                 Category Summary
 ┏━━━━━━━━━━┳━━━━━━━┳━━━━━━┳━━━━━━┳━━━━━━┳━━━━━━━┓
 ┃ Category ┃ Score ┃ Pass ┃ Warn ┃ Fail ┃ Total ┃
 ┡━━━━━━━━━━╇━━━━━━━╇━━━━━━╇━━━━━━╇━━━━━━╇━━━━━━━┩
-│ Security │ 55.8% │   10 │    0 │    8 │    18 │
+│ Security │ 50.0% │    9 │    0 │    9 │    18 │
 │ FinOps   │ 41.7% │    2 │    0 │    3 │     5 │
 └──────────┴───────┴──────┴──────┴──────┴───────┘
                                                 Node Inventory
@@ -56,7 +56,7 @@ eks-pulse Overall Score: 53.1% (12 PASS, 0 WARN, 11 FAIL) | Gate (80%): FAIL
 │                       │           │           │                     │       │       │ use larger instance  │
 └───────────────────────┴───────────┴───────────┴─────────────────────┴───────┴───────┴──────────────────────┘
 EC2 Spot Share: 50.0% (1/2 active instances)
-                                                Findings (11)
+                                                Findings (12)
 ┏━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
 ┃ Status ┃ Severity ┃ Check   ┃ Resource                              ┃ Detail                               ┃
 ┡━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┩
@@ -75,6 +75,8 @@ EC2 Spot Share: 50.0% (1/2 active instances)
 │        │          │         │                                       │ runAsUser.                           │
 │ FAIL   │ HIGH     │ SEC-004 │ legacy/debug-agent-fail/agent         │ Container does not set               │
 │        │          │         │                                       │ allowPrivilegeEscalation=false.      │
+│ FAIL   │ HIGH     │ SEC-023 │ legacy/debug-agent-fail/agent         │ Container sets                       │
+│        │          │         │                                       │ securityContext.procMount=Unmasked.  │
 │ FAIL   │ MEDIUM   │ FIN-002 │ cluster/ec2-spot                      │ Spot instance share is 50.0% (1/2),  │
 │        │          │         │                                       │ below the 60% threshold.             │
 │ FAIL   │ MEDIUM   │ FIN-004 │ node/ip-10-0-2-20.ec2.internal        │ Kubelet version v1.29.4-eks-0000001  │

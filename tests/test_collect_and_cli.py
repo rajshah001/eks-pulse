@@ -197,3 +197,42 @@ def test_end_to_end_html_contains_overall_score_and_all_fail_resources(tmp_path:
     assert "<link" not in html_text.lower()
     assert "http://" not in html_text.lower()
     assert "https://" not in html_text.lower()
+
+
+def test_cli_json_and_table_output_surface_sec023_unmasked_proc_mount() -> None:
+    json_res = runner.invoke(
+        app,
+        [
+            "scan",
+            "--input-dir",
+            str(FIXTURE_DIR),
+            "--format",
+            "json",
+            "--min-score",
+            "0",
+        ],
+    )
+    assert json_res.exit_code == 0
+    sec023 = [r for r in json.loads(json_res.stdout)["results"] if r["check_id"] == "SEC-023"]
+    assert {r["resource"]: r["status"] for r in sec023} == {
+        "payments/api-server-clean/api": "PASS",
+        "legacy/debug-agent-fail/agent": "FAIL",
+    }
+
+    table_res = runner.invoke(
+        app,
+        [
+            "scan",
+            "--input-dir",
+            str(FIXTURE_DIR),
+            "--format",
+            "table",
+            "--min-score",
+            "0",
+        ],
+    )
+    assert table_res.exit_code == 0
+    sec023_rows = [line for line in table_res.stdout.splitlines() if "SEC-023" in line]
+    assert len(sec023_rows) == 1
+    assert "FAIL" in sec023_rows[0]
+    assert "legacy/debug-agent-fail/agent" in sec023_rows[0]
