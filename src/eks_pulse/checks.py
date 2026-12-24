@@ -23,6 +23,12 @@ _SYSTEM_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease"}
 _ENFORCE_LABEL = "pod-security.kubernetes.io/enforce"
 _VALID_SAFE_PSA_LEVELS = frozenset({"baseline", "restricted"})
 
+_SYSTEM_MASTERS = "system:masters"
+_AWS_AUTH_RESOURCE = "kube-system/aws-auth"
+_AWS_AUTH_KEY_RE = re.compile(r"^(?P<key>[A-Za-z_][A-Za-z0-9_-]*):(?:[ \t]+(?P<value>.*))?$")
+_AWS_AUTH_HEADER_RE = re.compile(r"[|>][1-9]?[+-]?")
+_AWS_AUTH_GROUP_SPLIT_RE = re.compile(r"[\[\],\n]+")
+
 
 @dataclass(frozen=True)
 class Result:
@@ -56,6 +62,11 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "security",
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
+    ),
+    "SEC-043": (
+        "security",
+        "HIGH",
+        "aws-auth ConfigMap maps an IAM principal to system:masters",
     ),
     "FIN-001": (
         "finops",
@@ -556,6 +567,159 @@ def check_cluster_admin_bindings(
     return results
 
 
+def _strip_yaml_comment(line: str) -> str:
+    """Drop a trailing YAML comment, ignoring '#' inside quotes."""
+    quote = ""
+    for idx, char in enumerate(line):
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "\"'":
+            quote = char
+        elif char == "#" and (idx == 0 or line[idx - 1] in " \t"):
+            return line[:idx]
+    return line
+
+
+def _read_yaml_scalar(token: str) -> str | None:
+    """Read a plain, single-, or double-quoted YAML scalar; None when escapes hide it."""
+    if token[:1] not in "\"'":
+        return token
+    if len(token) < 2 or token[-1] != token[0] or "\\" in token:
+        return None
+    return token[1:-1].replace("''", "'") if token[0] == "'" else token[1:-1]
+
+
+def _parse_aws_auth_block(block: str) -> tuple[list[tuple[str, list[str]]], list[str]]:
+    """Parse a mapUsers/mapRoles block scalar into (arn, groups) entries.
+
+    Reads the YAML subset eks-pulse understands without a YAML dependency: block
+    and flow sequences, any key order, quoted or plain scalars, and comments.
+    Returns the entries plus the text of anything it could not read.
+    """
+    entries: list[tuple[str, list[str]]] = []
+    unparsed: list[str] = []
+    arn: str | None = None
+    group_lines: list[str] = []
+    item_indent: int | None = None
+    groups_indent: int | None = None
+
+    def close_item() -> None:
+        nonlocal arn, group_lines
+        if arn is not None or group_lines:
+            groups: list[str] = []
+            for raw in _AWS_AUTH_GROUP_SPLIT_RE.split("\n".join(group_lines)):
+                if not raw.strip():
+                    continue
+                scalar = _read_yaml_scalar(raw.strip())
+                if scalar is None:
+                    unparsed.append(raw.strip())
+                else:
+                    groups.append(scalar)
+            entries.append((arn or "", groups))
+        arn = None
+        group_lines = []
+
+    for raw in block.replace("\r\n", "\n").replace("\r", "\n").expandtabs(4).split("\n"):
+        line = _strip_yaml_comment(raw)
+        text = line.strip()
+        if not text:
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+
+        if text.startswith("- ") or text == "-":
+            if groups_indent is not None and indent >= groups_indent:
+                group_lines.append(text[1:])
+                continue
+            close_item()
+            item_indent = groups_indent = None
+            indent += len(text) - len(text[1:].lstrip())
+            text = text[1:].strip()
+            if not text:
+                continue
+
+        key_match = _AWS_AUTH_KEY_RE.match(text)
+        if key_match and (item_indent is None or indent == item_indent):
+            item_indent = indent
+            key = key_match["key"]
+            if key in {"userarn", "rolearn"}:
+                scalar = _read_yaml_scalar((key_match["value"] or "").strip())
+                if scalar is None:
+                    unparsed.append((key_match["value"] or "").strip())
+                arn = scalar or ""
+                groups_indent = None
+            elif key == "groups":
+                groups_indent = indent
+                group_lines = [key_match["value"] or ""]
+            else:
+                groups_indent = None
+            continue
+        if groups_indent is not None and indent >= groups_indent:
+            group_lines.append(text)
+            continue
+        if not _AWS_AUTH_HEADER_RE.fullmatch(text):
+            unparsed.append(text)
+
+    close_item()
+    return entries, unparsed
+
+
+def check_aws_auth_system_masters(aws_auth: dict[str, Any] | None) -> list[Result]:
+    """SEC-043: Flag aws-auth ConfigMap entries mapping an IAM principal to system:masters."""
+    if aws_auth is None:
+        return []
+
+    results: list[Result] = []
+    data = _as_dict(aws_auth.get("data"))
+    for section in ("mapUsers", "mapRoles"):
+        block = data.get(section)
+        if not isinstance(block, str) or not block.strip():
+            continue
+        entries, unparsed = _parse_aws_auth_block(block)
+        for arn, groups in entries:
+            safe_arn = sanitize_name(arn, fallback="unknown-principal")
+            if _SYSTEM_MASTERS in groups:
+                status: Status = "FAIL"
+                detail = (
+                    f"aws-auth {section} maps IAM principal '{safe_arn}' to "
+                    "'system:masters', bypassing all RBAC checks."
+                )
+            else:
+                status = "PASS"
+                detail = (
+                    f"aws-auth {section} does not map IAM principal '{safe_arn}' "
+                    "to 'system:masters'."
+                )
+            results.append(
+                Result(
+                    check_id="SEC-043",
+                    severity="HIGH",
+                    resource=f"{_AWS_AUTH_RESOURCE}/{section}/{safe_arn}",
+                    status=status,
+                    detail=detail,
+                    category="security",
+                )
+            )
+        if unparsed:
+            # Never let a mapping we cannot structure-parse pass silently.
+            names_masters = any(_SYSTEM_MASTERS in text for text in unparsed)
+            naming = " naming 'system:masters'" if names_masters else ""
+            results.append(
+                Result(
+                    check_id="SEC-043",
+                    severity="HIGH",
+                    resource=_AWS_AUTH_RESOURCE,
+                    status="FAIL" if names_masters else "WARN",
+                    detail=(
+                        f"aws-auth data.{section} has {len(unparsed)} item(s) eks-pulse "
+                        f"could not parse{naming}; review the ConfigMap manually."
+                    ),
+                    category="security",
+                )
+            )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +731,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_aws_auth_system_masters(snapshot.aws_auth))
     return results
