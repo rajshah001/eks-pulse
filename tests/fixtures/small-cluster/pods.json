@@ -39,6 +39,21 @@
                 "cpu": "1000m",
                 "memory": "2Gi"
               }
+            },
+            "volumeMounts": [
+              {
+                "name": "api-tls",
+                "mountPath": "/etc/api/tls",
+                "readOnly": true
+              }
+            ]
+          }
+        ],
+        "volumes": [
+          {
+            "name": "api-tls",
+            "secret": {
+              "secretName": "api-server-tls"
             }
           }
         ]
@@ -71,6 +86,20 @@
                 "cpu": "950m",
                 "memory": "1900Mi"
               }
+            },
+            "volumeMounts": [
+              {
+                "name": "agent-config",
+                "mountPath": "/etc/agent"
+              }
+            ]
+          }
+        ],
+        "volumes": [
+          {
+            "name": "agent-config",
+            "configMap": {
+              "name": "debug-agent-config"
             }
           }
         ]

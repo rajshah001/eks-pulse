@@ -22,6 +22,7 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _SYSTEM_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease"})
 _ENFORCE_LABEL = "pod-security.kubernetes.io/enforce"
 _VALID_SAFE_PSA_LEVELS = frozenset({"baseline", "restricted"})
+_SECRET_VOLUME_KINDS = {"secret": "Secret", "configMap": "ConfigMap"}
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,7 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
     ),
+    "SEC-044": ("security", "LOW", "Secret or ConfigMap volume mounted without readOnly: true"),
     "FIN-001": (
         "finops",
         "MEDIUM",
@@ -556,6 +558,52 @@ def check_cluster_admin_bindings(
     return results
 
 
+def check_writable_secret_mounts(pods: list[dict[str, Any]]) -> list[Result]:
+    """SEC-044: Flag Secret/ConfigMap volume mounts that do not set readOnly: true."""
+    results: list[Result] = []
+    for pod in pods:
+        namespace, _, spec = _pod_meta(pod)
+        if namespace in _SYSTEM_NAMESPACES:
+            continue
+
+        secret_volumes: dict[str, str] = {}
+        for volume in _as_list(spec.get("volumes")):
+            raw_name = volume.get("name") if isinstance(volume, dict) else None
+            if isinstance(raw_name, str):
+                for key, kind in _SECRET_VOLUME_KINDS.items():
+                    if key in volume:
+                        secret_volumes[raw_name] = kind
+
+        for resource_id, container, _ in _iter_pod_containers(pod):
+            for mount in _as_list(container.get("volumeMounts")):
+                if not isinstance(mount, dict):
+                    continue
+                raw_name = mount.get("name")
+                if not isinstance(raw_name, str):
+                    continue
+                kind = secret_volumes.get(raw_name)
+                if kind is None or mount.get("readOnly") is True:
+                    continue
+                mount_name = sanitize_name(raw_name, fallback="unknown-volume")
+                mount_path = sanitize_text(mount.get("mountPath"))
+                at_path = f" at {mount_path}" if mount_path else ""
+                detail = (
+                    f"Container mounts {kind} volume '{mount_name}'{at_path} "
+                    "without readOnly: true."
+                )
+                results.append(
+                    Result(
+                        check_id="SEC-044",
+                        severity="LOW",
+                        resource=f"{resource_id}/{mount_name}",
+                        status="FAIL",
+                        detail=detail,
+                        category="security",
+                    )
+                )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -565,6 +613,7 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_allow_privilege_escalation(snapshot.pods))
     results.extend(check_resource_limits(snapshot.pods))
     results.extend(check_default_service_account(snapshot.pods))
+    results.extend(check_writable_secret_mounts(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
     return results
