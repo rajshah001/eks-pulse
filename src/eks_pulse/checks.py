@@ -57,6 +57,7 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
     ),
+    "SEC-045": ("security", "HIGH", "EKS node instance does not enforce IMDSv2"),
     "FIN-001": (
         "finops",
         "MEDIUM",
@@ -556,6 +557,45 @@ def check_cluster_admin_bindings(
     return results
 
 
+def check_node_imdsv2(ec2_instances: list[dict[str, Any]] | None) -> list[Result]:
+    """SEC-045: Flag EC2 instances that do not require IMDSv2.
+
+    ``ec2_instances`` is ``None`` when ``ec2_instances.json`` was not supplied; an absent or
+    empty list emits no results. AWS reports ``MetadataOptions.HttpTokens`` as a lowercase enum,
+    so only the exact value ``required`` passes; anything else, including a missing
+    ``MetadataOptions`` block, fails closed.
+    """
+    results: list[Result] = []
+    for instance in ec2_instances or []:
+        http_tokens = _as_dict(instance.get("MetadataOptions")).get("HttpTokens")
+
+        status: Status = "FAIL"
+        if http_tokens == "required":
+            status = "PASS"
+            detail = "MetadataOptions.HttpTokens is required, so IMDSv2 is enforced."
+        elif http_tokens is None:
+            detail = "MetadataOptions.HttpTokens is missing, so IMDSv2 enforcement is unverified."
+        else:
+            detail = (
+                "MetadataOptions.HttpTokens is "
+                f"{sanitize_name(http_tokens, fallback='unknown')}, so IMDSv1 is allowed."
+            )
+
+        results.append(
+            Result(
+                check_id="SEC-045",
+                severity="HIGH",
+                resource=format_resource_id(
+                    "instance", instance.get("InstanceId"), fallback="unknown-instance"
+                ),
+                status=status,
+                detail=detail,
+                category="security",
+            )
+        )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +607,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_node_imdsv2(snapshot.ec2_instances))
     return results

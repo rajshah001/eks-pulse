@@ -27,7 +27,7 @@ def test_collect_dir_loads_small_cluster_fixture() -> None:
     assert len(snapshot.namespaces) == 2
     assert len(snapshot.cluster_role_bindings) == 2
     assert snapshot.ec2_instances is not None
-    assert len(snapshot.ec2_instances) == 2
+    assert len(snapshot.ec2_instances) == 3
 
 
 def test_collect_dir_errors_on_missing_dir_or_missing_manifest(tmp_path: Path) -> None:
