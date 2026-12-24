@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -10,7 +11,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from typer.testing import CliRunner
 
-from eks_pulse.checks import run_security_checks
+from eks_pulse.checks import CHECK_DESCRIPTIONS, run_security_checks
 from eks_pulse.cli import app
 from eks_pulse.collect import (
     KARPENTER_EC2NODECLASSES_FILENAME,
@@ -45,6 +46,8 @@ def test_collect_dir_loads_small_cluster_fixture() -> None:
     assert len(snapshot.cluster_role_bindings) == 2
     assert snapshot.ec2_instances is not None
     assert len(snapshot.ec2_instances) == 2
+    assert snapshot.karpenter_ec2nodeclasses is not None
+    assert len(snapshot.karpenter_ec2nodeclasses) == 2
 
 
 def test_collect_dir_errors_on_missing_dir_or_missing_manifest(tmp_path: Path) -> None:
@@ -256,6 +259,90 @@ def test_cli_json_and_table_formats() -> None:
     assert table_res.stdout.count("eks-pulse Overall Score:") == 1
     assert "Category Summary" in table_res.stdout
     assert "Node Inventory" in table_res.stdout
+    assert "SEC-043" in table_res.stdout
+
+
+def test_cli_output_wires_sec043_from_fixture_and_registry() -> None:
+    json_res = runner.invoke(
+        app,
+        [
+            "scan",
+            "--input-dir",
+            str(FIXTURE_DIR),
+            "--format",
+            "json",
+            "--min-score",
+            "0",
+        ],
+    )
+    assert json_res.exit_code == 0
+    sec043 = [res for res in json.loads(json_res.stdout)["results"] if res["check_id"] == "SEC-043"]
+    assert [(res["resource"], res["status"]) for res in sec043] == [
+        ("ec2nodeclass/general-encrypted-clean", "PASS"),
+        ("ec2nodeclass/legacy-unencrypted-fail", "FAIL"),
+    ]
+
+    findings = [res for res in sec043 if res["status"] != "PASS"]
+    assert len(findings) == 1
+    assert findings[0]["severity"] == "HIGH"
+    assert "blockDeviceMappings[0]" in findings[0]["detail"]
+
+    table_res = runner.invoke(
+        app,
+        [
+            "scan",
+            "--input-dir",
+            str(FIXTURE_DIR),
+            "--format",
+            "table",
+            "--min-score",
+            "0",
+        ],
+    )
+    assert table_res.exit_code == 0
+    assert "SEC-043" in table_res.stdout
+    assert "ec2nodeclass/legacy-unencrypted-fail" in table_res.stdout
+
+    html_res = runner.invoke(
+        app,
+        [
+            "scan",
+            "--input-dir",
+            str(FIXTURE_DIR),
+            "--format",
+            "html",
+            "--min-score",
+            "0",
+        ],
+    )
+    assert html_res.exit_code == 0
+    assert CHECK_DESCRIPTIONS["SEC-043"][2] in html_res.stdout
+
+
+def test_cli_skips_sec043_without_an_ec2nodeclass_snapshot(tmp_path: Path) -> None:
+    snapshot_dir = tmp_path / "snapshot"
+    shutil.copytree(FIXTURE_DIR, snapshot_dir)
+    nodeclass_path = snapshot_dir / KARPENTER_EC2NODECLASSES_FILENAME
+    nodeclass_path.unlink()
+
+    for nodeclass_json in (None, _EMPTY_LIST_JSON):
+        if nodeclass_json is not None:
+            nodeclass_path.write_text(nodeclass_json, encoding="utf-8")
+        res = runner.invoke(
+            app,
+            [
+                "scan",
+                "--input-dir",
+                str(snapshot_dir),
+                "--format",
+                "json",
+                "--min-score",
+                "0",
+            ],
+        )
+        assert res.exit_code == 0
+        results = json.loads(res.stdout)["results"]
+        assert [r for r in results if r["check_id"] == "SEC-043"] == []
 
 
 def test_end_to_end_html_contains_overall_score_and_all_fail_resources(tmp_path: Path) -> None:
