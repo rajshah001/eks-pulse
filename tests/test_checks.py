@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from eks_pulse.checks import (
+    CHECK_DESCRIPTIONS,
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
     check_default_service_account,
@@ -11,6 +12,7 @@ from eks_pulse.checks import (
     check_privileged_containers,
     check_resource_limits,
     check_run_as_non_root,
+    check_system_namespace_workloads,
     format_resource_id,
     sanitize_name,
     sanitize_text,
@@ -301,3 +303,83 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-042: Non-system workloads in kube-system, kube-public, kube-node-lease ---
+
+
+def test_sec042_exempts_system_component_name_prefixes() -> None:
+    pods = [
+        _pod(name, "kube-system")
+        for name in (
+            "kube-apiserver-ip-10-0-1-10.ec2.internal",
+            "kube-proxy-abcde",
+            "coredns-6d4b8d8c9d-abcde",
+            "csi-node-abcde",
+            "aws-node-abcde",
+            "kube-state-metrics-6d4b8d8c9d-abcde",
+            "metrics-server-6d4b8d8c9d-abcde",
+        )
+    ]
+    results = check_system_namespace_workloads(pods)
+    assert len(results) == len(pods)
+    assert {r.status for r in results} == {"PASS"}
+
+
+def test_sec042_system_namespace_workloads_both_outcomes() -> None:
+    pods = [
+        _pod("aws-node-abcde", "kube-system"),
+        _pod("payments-cron", "kube-system"),
+        _pod("nginx", "kube-public"),
+        _pod("nginx", "kube-node-lease"),
+        _pod("payments-cron", "prod"),
+        _pod("nginx", "default"),
+    ]
+    results = check_system_namespace_workloads(pods)
+    by_res = {r.resource: r for r in results}
+
+    assert sorted(by_res) == [
+        "kube-node-lease/nginx",
+        "kube-public/nginx",
+        "kube-system/aws-node-abcde",
+        "kube-system/payments-cron",
+    ]
+    assert by_res["kube-system/aws-node-abcde"].status == "PASS"
+    assert by_res["kube-system/payments-cron"].status == "FAIL"
+    assert by_res["kube-public/nginx"].status == "FAIL"
+    assert by_res["kube-node-lease/nginx"].status == "FAIL"
+
+    fail = by_res["kube-public/nginx"]
+    assert fail.check_id == "SEC-042"
+    assert fail.severity == "MEDIUM"
+    assert fail.category == "security"
+    assert "kube-public" in fail.detail
+
+
+def test_sec042_evaluates_pods_regardless_of_phase() -> None:
+    pods = [
+        {**_pod(f"job-{phase.lower()}", "kube-system"), "status": {"phase": phase}}
+        for phase in ("Pending", "Running", "Succeeded", "Failed")
+    ]
+    results = check_system_namespace_workloads(pods)
+    assert [r.status for r in results] == ["FAIL"] * 4
+
+
+def test_sec042_empty_input_and_malformed_metadata() -> None:
+    assert check_system_namespace_workloads([]) == []
+
+    results = check_system_namespace_workloads(
+        [{"metadata": {"namespace": "kube-system"}}, {"metadata": {"name": "nginx"}}]
+    )
+    assert [(r.resource, r.status) for r in results] == [("kube-system/unknown-pod", "FAIL")]
+
+
+def test_sec042_registry_entry_matches_emitted_severity() -> None:
+    category, severity, description = CHECK_DESCRIPTIONS["SEC-042"]
+    assert category == "security"
+    assert "kube-system" in description
+
+    results = check_system_namespace_workloads(
+        [_pod("coredns-abcde", "kube-system"), _pod("nginx", "kube-system")]
+    )
+    assert {r.severity for r in results} == {severity}
