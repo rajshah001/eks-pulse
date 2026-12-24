@@ -29,8 +29,8 @@ echo exit=$?
 Actual output from running `.venv/bin/eks-pulse scan --input-dir tests/fixtures/small-cluster --output /tmp/eks-pulse-report.html`:
 
 ```text
-Overall score: 48.3% (10 PASS, 0 WARN, 11 FAIL)
-Security: 50.0% | FinOps: 41.7%
+Overall score: 47.5% (10 PASS, 0 WARN, 12 FAIL)
+Security: 48.9% | FinOps: 41.7%
 Wrote html scorecard to /tmp/eks-pulse-report.html
 exit=2
 ```
@@ -38,12 +38,12 @@ exit=2
 Actual output from running `.venv/bin/eks-pulse scan --input-dir tests/fixtures/small-cluster --format table`:
 
 ```text
-eks-pulse Overall Score: 48.3% (10 PASS, 0 WARN, 11 FAIL) | Gate (80%): FAIL
+eks-pulse Overall Score: 47.5% (10 PASS, 0 WARN, 12 FAIL) | Gate (80%): FAIL
                 Category Summary
 ┏━━━━━━━━━━┳━━━━━━━┳━━━━━━┳━━━━━━┳━━━━━━┳━━━━━━━┓
 ┃ Category ┃ Score ┃ Pass ┃ Warn ┃ Fail ┃ Total ┃
 ┡━━━━━━━━━━╇━━━━━━━╇━━━━━━╇━━━━━━╇━━━━━━╇━━━━━━━┩
-│ Security │ 50.0% │    8 │    0 │    8 │    16 │
+│ Security │ 48.9% │    8 │    0 │    9 │    17 │
 │ FinOps   │ 41.7% │    2 │    0 │    3 │     5 │
 └──────────┴───────┴──────┴──────┴──────┴───────┘
                                                 Node Inventory
@@ -56,39 +56,42 @@ eks-pulse Overall Score: 48.3% (10 PASS, 0 WARN, 11 FAIL) | Gate (80%): FAIL
 │                       │           │           │                     │       │       │ use larger instance  │
 └───────────────────────┴───────────┴───────────┴─────────────────────┴───────┴───────┴──────────────────────┘
 EC2 Spot Share: 50.0% (1/2 active instances)
-                                                Findings (11)
-┏━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
-┃ Status ┃ Severity ┃ Check   ┃ Resource                              ┃ Detail                               ┃
-┡━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┩
-│ FAIL   │ CRITICAL │ SEC-001 │ legacy/debug-agent-fail/agent         │ Container sets                       │
-│        │          │         │                                       │ securityContext.privileged=true.     │
-│ FAIL   │ CRITICAL │ SEC-008 │ clusterrolebinding/dev-cluster-admin… │ ClusterRoleBinding grants            │
-│        │          │         │                                       │ 'cluster-admin' to non-system        │
-│        │          │         │                                       │ subject(s): User:contractor-example. │
-│ FAIL   │ HIGH     │ FIN-003 │ node/ip-10-0-2-20.ec2.internal        │ Requested resources exceed 90% of    │
-│        │          │         │                                       │ allocatable (CPU: 95.0%, memory:     │
-│        │          │         │                                       │ 92.8%).                              │
-│ FAIL   │ HIGH     │ SEC-002 │ legacy/debug-agent-fail               │ Pod enables host namespace sharing:  │
-│        │          │         │                                       │ hostNetwork, hostPID.                │
-│ FAIL   │ HIGH     │ SEC-003 │ legacy/debug-agent-fail/agent         │ Container does not set               │
-│        │          │         │                                       │ runAsNonRoot=true or a non-zero      │
-│        │          │         │                                       │ runAsUser.                           │
-│ FAIL   │ HIGH     │ SEC-004 │ legacy/debug-agent-fail/agent         │ Container does not set               │
-│        │          │         │                                       │ allowPrivilegeEscalation=false.      │
-│ FAIL   │ MEDIUM   │ FIN-002 │ cluster/ec2-spot                      │ Spot instance share is 50.0% (1/2),  │
-│        │          │         │                                       │ below the 60% threshold.             │
-│ FAIL   │ MEDIUM   │ FIN-004 │ node/ip-10-0-2-20.ec2.internal        │ Kubelet version v1.29.4-eks-0000001  │
-│        │          │         │                                       │ lags newest node minor v1.31 by 2    │
-│        │          │         │                                       │ minor version(s).                    │
-│ FAIL   │ MEDIUM   │ SEC-005 │ legacy/debug-agent-fail/agent         │ Container defines no                 │
-│        │          │         │                                       │ resources.limits.                    │
-│ FAIL   │ MEDIUM   │ SEC-006 │ legacy/debug-agent-fail               │ Pod uses the default ServiceAccount  │
-│        │          │         │                                       │ without                              │
-│        │          │         │                                       │ automountServiceAccountToken=false.  │
-│ FAIL   │ MEDIUM   │ SEC-007 │ namespace/legacy                      │ Namespace is missing the             │
-│        │          │         │                                       │ pod-security.kubernetes.io/enforce   │
-│        │          │         │                                       │ label.                               │
-└────────┴──────────┴─────────┴───────────────────────────────────────┴──────────────────────────────────────┘
+                                                Findings (12)
+┏━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃ Status ┃ Severity ┃ Check   ┃ Resource                             ┃ Detail                                ┃
+┡━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┩
+│ FAIL   │ CRITICAL │ SEC-001 │ legacy/debug-agent-fail/agent        │ Container sets                        │
+│        │          │         │                                      │ securityContext.privileged=true.      │
+│ FAIL   │ CRITICAL │ SEC-008 │ clusterrolebinding/dev-cluster-admi… │ ClusterRoleBinding grants             │
+│        │          │         │                                      │ 'cluster-admin' to non-system         │
+│        │          │         │                                      │ subject(s): User:contractor-example.  │
+│ FAIL   │ HIGH     │ FIN-003 │ node/ip-10-0-2-20.ec2.internal       │ Requested resources exceed 90% of     │
+│        │          │         │                                      │ allocatable (CPU: 95.0%, memory:      │
+│        │          │         │                                      │ 92.8%).                               │
+│ FAIL   │ HIGH     │ SEC-002 │ legacy/debug-agent-fail              │ Pod enables host namespace sharing:   │
+│        │          │         │                                      │ hostNetwork, hostPID.                 │
+│ FAIL   │ HIGH     │ SEC-003 │ legacy/debug-agent-fail/agent        │ Container does not set                │
+│        │          │         │                                      │ runAsNonRoot=true or a non-zero       │
+│        │          │         │                                      │ runAsUser.                            │
+│ FAIL   │ HIGH     │ SEC-004 │ legacy/debug-agent-fail/agent        │ Container does not set                │
+│        │          │         │                                      │ allowPrivilegeEscalation=false.       │
+│ FAIL   │ MEDIUM   │ FIN-002 │ cluster/ec2-spot                     │ Spot instance share is 50.0% (1/2),   │
+│        │          │         │                                      │ below the 60% threshold.              │
+│ FAIL   │ MEDIUM   │ FIN-004 │ node/ip-10-0-2-20.ec2.internal       │ Kubelet version v1.29.4-eks-0000001   │
+│        │          │         │                                      │ lags newest node minor v1.31 by 2     │
+│        │          │         │                                      │ minor version(s).                     │
+│ FAIL   │ MEDIUM   │ SEC-005 │ legacy/debug-agent-fail/agent        │ Container defines no                  │
+│        │          │         │                                      │ resources.limits.                     │
+│ FAIL   │ MEDIUM   │ SEC-006 │ legacy/debug-agent-fail              │ Pod uses the default ServiceAccount   │
+│        │          │         │                                      │ without                               │
+│        │          │         │                                      │ automountServiceAccountToken=false.   │
+│ FAIL   │ MEDIUM   │ SEC-007 │ namespace/legacy                     │ Namespace is missing the              │
+│        │          │         │                                      │ pod-security.kubernetes.io/enforce    │
+│        │          │         │                                      │ label.                                │
+│ FAIL   │ LOW      │ SEC-044 │ legacy/debug-agent-fail/agent/agent… │ Container mounts ConfigMap volume     │
+│        │          │         │                                      │ 'agent-config' at /etc/agent without  │
+│        │          │         │                                      │ readOnly: true.                       │
+└────────┴──────────┴─────────┴──────────────────────────────────────┴───────────────────────────────────────┘
 exit=2
 ```
 

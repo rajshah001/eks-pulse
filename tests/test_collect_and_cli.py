@@ -162,6 +162,26 @@ def test_cli_json_and_table_formats() -> None:
     assert "Node Inventory" in table_res.stdout
 
 
+def test_cli_json_reports_sec044_for_writable_mount_only() -> None:
+    res = runner.invoke(
+        app,
+        ["scan", "--input-dir", str(FIXTURE_DIR), "--format", "json", "--min-score", "0"],
+    )
+    assert res.exit_code == 0
+    # Exactly one finding: the read-only Secret mount on api-server-clean is not reported.
+    assert [r for r in json.loads(res.stdout)["results"] if r["check_id"] == "SEC-044"] == [
+        {
+            "check_id": "SEC-044",
+            "severity": "LOW",
+            "resource": "legacy/debug-agent-fail/agent/agent-config",
+            "status": "FAIL",
+            "detail": "Container mounts ConfigMap volume 'agent-config' at /etc/agent "
+            "without readOnly: true.",
+            "category": "security",
+        }
+    ]
+
+
 def test_end_to_end_html_contains_overall_score_and_all_fail_resources(tmp_path: Path) -> None:
     snapshot = collect_dir(FIXTURE_DIR)
     expected_results = [
