@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from eks_pulse.checks import (
+    CHECK_DESCRIPTIONS,
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
     check_default_service_account,
@@ -12,9 +13,11 @@ from eks_pulse.checks import (
     check_resource_limits,
     check_run_as_non_root,
     format_resource_id,
+    run_security_checks,
     sanitize_name,
     sanitize_text,
 )
+from eks_pulse.collect import ClusterSnapshot
 
 
 def _pod(
@@ -176,9 +179,107 @@ def test_sec004_allow_privilege_escalation_both_outcomes() -> None:
     ]
     results = check_allow_privilege_escalation(pods)
     by_res = {r.resource: r for r in results}
+    assert len(results) == 3
+    assert {r.check_id for r in results} == {"SEC-004"}
+    assert {r.severity for r in results} == {"HIGH"}
+    assert {r.category for r in results} == {"security"}
     assert by_res["prod/clean/app"].status == "PASS"
+    assert by_res["prod/clean/app"].detail == "Container sets allowPrivilegeEscalation=false."
+    fail_detail = "Container does not set allowPrivilegeEscalation=false."
     assert by_res["prod/omitted/app"].status == "FAIL"
+    assert by_res["prod/omitted/app"].detail == fail_detail
     assert by_res["prod/explicit-true/app"].status == "FAIL"
+    assert by_res["prod/explicit-true/app"].detail == fail_detail
+
+
+def test_sec004_init_and_ephemeral_containers_are_checked() -> None:
+    pods = [
+        _pod(
+            "mixed",
+            spec={
+                "containers": [
+                    {"name": "app", "securityContext": {"allowPrivilegeEscalation": False}},
+                    {"name": "sidecar"},
+                ],
+                "initContainers": [
+                    {"name": "setup", "securityContext": {"allowPrivilegeEscalation": False}},
+                    {"name": "migrate"},
+                ],
+                "ephemeralContainers": [
+                    {"name": "inspect", "securityContext": {"allowPrivilegeEscalation": False}},
+                    {"name": "debugger"},
+                ],
+            },
+        )
+    ]
+    results = check_allow_privilege_escalation(pods)
+    assert len(results) == 6
+    assert {r.resource: r.status for r in results} == {
+        "prod/mixed/app": "PASS",
+        "prod/mixed/sidecar": "FAIL",
+        "prod/mixed/init:setup": "PASS",
+        "prod/mixed/init:migrate": "FAIL",
+        "prod/mixed/ephemeral:inspect": "PASS",
+        "prod/mixed/ephemeral:debugger": "FAIL",
+    }
+
+
+def test_sec004_ignores_pod_level_context_and_requires_boolean_false() -> None:
+    pods = [
+        _pod(
+            "pod-level",
+            spec={
+                "securityContext": {"allowPrivilegeEscalation": False},
+                "containers": [{"name": "app"}],
+            },
+        ),
+        _pod(
+            "non-boolean",
+            spec={
+                "containers": [
+                    {"name": "null", "securityContext": {"allowPrivilegeEscalation": None}},
+                    {"name": "string", "securityContext": {"allowPrivilegeEscalation": "false"}},
+                    {"name": "zero", "securityContext": {"allowPrivilegeEscalation": 0}},
+                ]
+            },
+        ),
+    ]
+    results = check_allow_privilege_escalation(pods)
+    assert [(r.resource, r.status) for r in results] == [
+        ("prod/pod-level/app", "FAIL"),
+        ("prod/non-boolean/null", "FAIL"),
+        ("prod/non-boolean/string", "FAIL"),
+        ("prod/non-boolean/zero", "FAIL"),
+    ]
+
+
+def test_sec004_skips_pods_with_missing_spec_or_containers() -> None:
+    pods = [
+        {"metadata": {"name": "no-spec", "namespace": "prod"}},
+        {"metadata": {"name": "null-spec", "namespace": "prod"}, "spec": None},
+        _pod("empty-spec"),
+        _pod(
+            "no-containers",
+            spec={"containers": [], "initContainers": [], "ephemeralContainers": []},
+        ),
+        _pod("null-containers", spec={"containers": None, "initContainers": None}),
+        _pod("malformed-containers", spec={"containers": [None, "app", {"name": "app"}]}),
+    ]
+    results = check_allow_privilege_escalation(pods)
+    assert [(r.resource, r.status) for r in results] == [("prod/malformed-containers/app", "FAIL")]
+
+
+def test_sec004_is_catalogued_and_included_in_run_security_checks() -> None:
+    assert CHECK_DESCRIPTIONS["SEC-004"][:2] == ("security", "HIGH")
+
+    snapshot = ClusterSnapshot(
+        pods=[_pod("no-ape", spec={"containers": [{"name": "app"}]})],
+        nodes=[],
+        namespaces=[],
+        cluster_role_bindings=[],
+    )
+    sec004 = [r for r in run_security_checks(snapshot) if r.check_id == "SEC-004"]
+    assert [(r.resource, r.status) for r in sec004] == [("prod/no-ape/app", "FAIL")]
 
 
 # --- SEC-005: resources.limits ---
