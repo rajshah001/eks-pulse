@@ -34,6 +34,8 @@ def test_collect_dir_loads_small_cluster_fixture() -> None:
     assert len(snapshot.cluster_role_bindings) == 2
     assert snapshot.ec2_instances is not None
     assert len(snapshot.ec2_instances) == 2
+    assert snapshot.aws_auth is not None
+    assert set(snapshot.aws_auth["data"]) == {"mapUsers", "mapRoles"}
 
 
 def test_collect_dir_errors_on_missing_dir_or_missing_manifest(tmp_path: Path) -> None:
@@ -51,7 +53,30 @@ def test_collect_dir_allows_missing_optional_ec2_file(tmp_path: Path) -> None:
 
     snapshot = collect_dir(tmp_path)
     assert snapshot.ec2_instances is None
+    assert snapshot.aws_auth is None
     assert snapshot.pods == []
+
+
+def test_collect_dir_loads_optional_aws_auth_configmap(tmp_path: Path) -> None:
+    empty_list = json.dumps({"apiVersion": "v1", "kind": "List", "items": []})
+    for filename, _ in LIVE_COMMANDS:
+        (tmp_path / filename).write_text(empty_list, encoding="utf-8")
+    aws_auth_path = tmp_path / AWS_AUTH_FILENAME
+
+    aws_auth_path.write_text('{"data": {"mapUsers": "|\\n"}}', encoding="utf-8")
+    assert collect_dir(tmp_path).aws_auth == {"data": {"mapUsers": "|\n"}}
+
+    # What a shell redirect of `kubectl get ... --ignore-not-found` leaves behind.
+    aws_auth_path.write_text("", encoding="utf-8")
+    assert collect_dir(tmp_path).aws_auth is None
+
+    aws_auth_path.write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="expected a ConfigMap JSON object"):
+        collect_dir(tmp_path)
+
+
+def _fake_completed(argv: list[str], stdout: str) -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
 
 
 def test_collect_live_runs_readonly_kubectl_commands_without_shell(tmp_path: Path) -> None:
@@ -85,6 +110,48 @@ def test_collect_live_runs_readonly_kubectl_commands_without_shell(tmp_path: Pat
 def test_collect_live_rejects_flag_like_context(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Invalid kubectl context"):
         collect_live(tmp_path, context="--kubeconfig=/etc/passwd")
+
+
+def test_collect_live_saves_aws_auth_configmap(tmp_path: Path) -> None:
+    empty_list = json.dumps({"apiVersion": "v1", "kind": "List", "items": []})
+    configmap = json.dumps({"kind": "ConfigMap", "data": {"mapRoles": "|-\n"}})
+    outputs = iter([empty_list, empty_list, empty_list, empty_list, configmap])
+
+    with patch(
+        "eks_pulse.collect.subprocess.run",
+        side_effect=lambda argv, **_: _fake_completed(argv, next(outputs)),
+    ):
+        snapshot = collect_live(tmp_path)
+
+    assert snapshot.aws_auth == {"kind": "ConfigMap", "data": {"mapRoles": "|-\n"}}
+
+
+def test_collect_live_tolerates_missing_aws_auth_configmap(tmp_path: Path) -> None:
+    empty_list = json.dumps({"apiVersion": "v1", "kind": "List", "items": []})
+    stale = tmp_path / AWS_AUTH_FILENAME
+    stale.write_text('{"data": {"mapUsers": "|\\n"}}', encoding="utf-8")
+
+    def kubectl(argv: list[str], **_: object) -> subprocess.CompletedProcess:
+        missing = argv[2] == "configmap"
+        return _fake_completed(argv, "" if missing else empty_list)
+
+    with patch("eks_pulse.collect.subprocess.run", side_effect=kubectl):
+        snapshot = collect_live(tmp_path)
+
+    assert snapshot.aws_auth is None
+    assert not stale.exists()
+
+
+def test_collect_live_fails_loudly_when_aws_auth_read_is_denied(tmp_path: Path) -> None:
+    empty_list = json.dumps({"apiVersion": "v1", "kind": "List", "items": []})
+    allowed = [_fake_completed(["kubectl"], empty_list) for _ in LIVE_COMMANDS]
+    denied = subprocess.CalledProcessError(1, "kubectl", stderr="Error from server (Forbidden)")
+
+    with (
+        patch("eks_pulse.collect.subprocess.run", side_effect=[*allowed, denied]),
+        pytest.raises(RuntimeError, match="Forbidden"),
+    ):
+        collect_live(tmp_path)
 
 
 def test_cli_exit_code_2_below_min_score_and_writes_report(tmp_path: Path) -> None:
@@ -167,6 +234,40 @@ def test_cli_json_and_table_formats() -> None:
     assert table_res.stdout.count("eks-pulse Overall Score:") == 1
     assert "Category Summary" in table_res.stdout
     assert "Node Inventory" in table_res.stdout
+
+
+def test_cli_reports_sec043_from_fixture_in_json_and_table() -> None:
+    json_res = runner.invoke(
+        app,
+        ["scan", "--input-dir", str(FIXTURE_DIR), "--format", "json", "--min-score", "0"],
+    )
+    assert json_res.exit_code == 0
+    sec043 = [r for r in json.loads(json_res.stdout)["results"] if r["check_id"] == "SEC-043"]
+    assert sorted(r["status"] for r in sec043) == ["FAIL", "FAIL", "PASS", "PASS"]
+    assert {r["resource"] for r in sec043 if r["status"] == "FAIL"} == {
+        "kube-system/aws-auth/mapUsers/arn:aws:iam::111122223333:user_platform-admin-fail",
+        "kube-system/aws-auth/mapRoles/arn:aws:iam::111122223333:role_platform-admin-role-fail",
+    }
+
+    table_res = runner.invoke(
+        app,
+        ["scan", "--input-dir", str(FIXTURE_DIR), "--format", "table", "--min-score", "0"],
+    )
+    assert table_res.exit_code == 0
+    assert "SEC-043" in table_res.stdout
+
+
+def test_cli_skips_sec043_when_aws_auth_configmap_is_absent(tmp_path: Path) -> None:
+    empty_list = json.dumps({"apiVersion": "v1", "kind": "List", "items": []})
+    for filename, _ in LIVE_COMMANDS:
+        (tmp_path / filename).write_text(empty_list, encoding="utf-8")
+
+    res = runner.invoke(
+        app, ["scan", "--input-dir", str(tmp_path), "--format", "json", "--min-score", "0"]
+    )
+
+    assert res.exit_code == 0
+    assert not [r for r in json.loads(res.stdout)["results"] if r["check_id"] == "SEC-043"]
 
 
 def test_end_to_end_html_contains_overall_score_and_all_fail_resources(tmp_path: Path) -> None:

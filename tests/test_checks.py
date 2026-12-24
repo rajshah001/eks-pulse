@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import pytest
+
 from eks_pulse.checks import (
+    CHECK_DESCRIPTIONS,
     check_allow_privilege_escalation,
+    check_aws_auth_system_masters,
     check_cluster_admin_bindings,
     check_default_service_account,
     check_host_namespaces,
@@ -12,9 +16,11 @@ from eks_pulse.checks import (
     check_resource_limits,
     check_run_as_non_root,
     format_resource_id,
+    run_security_checks,
     sanitize_name,
     sanitize_text,
 )
+from eks_pulse.collect import ClusterSnapshot
 
 
 def _pod(
@@ -301,3 +307,201 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-043: aws-auth ConfigMap mapping IAM principals to system:masters ---
+
+_ADMIN_ARN = "arn:aws:iam::111122223333:user/platform-admin"
+_ADMIN_RES = "kube-system/aws-auth/mapUsers/arn:aws:iam::111122223333:user_platform-admin"
+
+
+def _aws_auth(**data: str) -> dict:
+    return {"metadata": {"name": "aws-auth", "namespace": "kube-system"}, "data": data}
+
+
+def test_sec043_flags_system_masters_in_mapusers_and_maproles() -> None:
+    configmap = _aws_auth(
+        mapUsers=(
+            "|-\n"
+            "  - userarn: arn:aws:iam::111122223333:user/platform-admin\n"
+            "    username: platform-admin\n"
+            "    groups:\n"
+            "      - system:masters\n"
+            "  - userarn: arn:aws:iam::111122223333:user/deploy-readonly\n"
+            "    username: deploy-readonly\n"
+            "    groups:\n"
+            "      - system:basic-user\n"
+            "      - system:discovery\n"
+        ),
+        mapRoles=(
+            "|-\n"
+            "  - rolearn: arn:aws:iam::444455556666:role/eks-node-role\n"
+            "    username: system:node:{{EC2PrivateDNSName}}\n"
+            "    groups:\n"
+            "      - system:bootstrappers\n"
+            "      - system:nodes\n"
+            "  - rolearn: arn:aws:iam::111122223333:role/cluster-admin-role\n"
+            "    username: cluster-admin-role\n"
+            "    groups:\n"
+            "      - system:masters\n"
+        ),
+    )
+    results = check_aws_auth_system_masters(configmap)
+    by_res = {r.resource: r for r in results}
+
+    assert len(results) == 4
+    assert {res: r.status for res, r in by_res.items()} == {
+        _ADMIN_RES: "FAIL",
+        "kube-system/aws-auth/mapRoles/arn:aws:iam::111122223333:role_cluster-admin-role": ("FAIL"),
+        "kube-system/aws-auth/mapUsers/arn:aws:iam::111122223333:user_deploy-readonly": "PASS",
+        "kube-system/aws-auth/mapRoles/arn:aws:iam::444455556666:role_eks-node-role": "PASS",
+    }
+    assert by_res[_ADMIN_RES].severity == "HIGH"
+    assert by_res[_ADMIN_RES].check_id == "SEC-043"
+    assert by_res[_ADMIN_RES].category == "security"
+    assert "system:masters" in by_res[_ADMIN_RES].detail
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        pytest.param(
+            "|-\n  - groups:\n      - system:masters\n"
+            "    userarn: arn:aws:iam::111122223333:user/platform-admin\n"
+            "    username: platform-admin\n",
+            id="groups-key-before-userarn",
+        ),
+        pytest.param(
+            "|-\n  - userarn: 'arn:aws:iam::111122223333:user/platform-admin'\n"
+            '    groups: ["system:masters", system:basic-user]\n',
+            id="quoted-scalar-and-inline-list",
+        ),
+        pytest.param(
+            "|-\r\n  - userarn: arn:aws:iam::111122223333:user/platform-admin\r\n"
+            "    groups: [\r\n      system:masters,  # cluster admin\r\n"
+            "      system:basic-user\r\n    ]\r\n",
+            id="multiline-list-crlf-and-comment",
+        ),
+        pytest.param(
+            "|-\n  -\n    userarn: arn:aws:iam::111122223333:user/platform-admin\n"
+            "    groups:\n    - system:masters\n",
+            id="bare-dash-and-list-at-key-indent",
+        ),
+    ],
+)
+def test_sec043_detects_system_masters_across_yaml_styles(block: str) -> None:
+    (results,) = check_aws_auth_system_masters(_aws_auth(mapUsers=block))
+    assert results.status == "FAIL"
+    assert results.resource == _ADMIN_RES
+
+
+def test_sec043_passes_principal_mapped_only_to_other_groups() -> None:
+    configmap = _aws_auth(
+        mapUsers=(
+            "|-\n  - userarn: arn:aws:iam::111122223333:user/platform-admin\n"
+            "    groups: [\"system:basic-user\", 'system:discovery']\n"
+        )
+    )
+    (results,) = check_aws_auth_system_masters(configmap)
+    assert results.status == "PASS"
+    assert results.resource == _ADMIN_RES
+
+
+def test_sec043_missing_configmap_or_empty_mappings_is_skipped() -> None:
+    assert check_aws_auth_system_masters(None) == []
+    assert check_aws_auth_system_masters({}) == []
+    assert check_aws_auth_system_masters({"data": {"mapUsers": "", "mapRoles": None}}) == []
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        pytest.param(
+            "|-\n  - userarn: arn:aws:iam::111122223333:user/platform-admin\n"
+            '    groups: ["system:\\x6dasters"]\n',
+            id="escaped-group-name",
+        ),
+        pytest.param(
+            "|-\n  [{userarn: arn:aws:iam::111122223333:user/platform-admin, "
+            "groups: [system:basic-user]}]\n",
+            id="toplevel-flow-list",
+        ),
+    ],
+)
+def test_sec043_warns_on_content_it_cannot_parse(block: str) -> None:
+    results = check_aws_auth_system_masters(_aws_auth(mapUsers=block))
+    warned = [r for r in results if r.status != "PASS"]
+    assert [(r.status, r.resource) for r in warned] == [("WARN", "kube-system/aws-auth")]
+    assert warned[0].severity == "HIGH"
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        pytest.param(
+            "|-\n  [{userarn: arn:aws:iam::111122223333:user/platform-admin, "
+            "groups: [system:masters]}]\n",
+            id="toplevel-flow-list",
+        ),
+        pytest.param(
+            "|-\n  - {userarn: arn:aws:iam::111122223333:user/platform-admin, "
+            "username: platform-admin, groups: [system:masters]}\n",
+            id="flow-mapping-entry",
+        ),
+        pytest.param(
+            "|-\n\t- userarn: arn:aws:iam::111122223333:user/platform-admin\n"
+            "\t\tgroups:\n\t\t\t- system:masters\n",
+            id="tab-indented",
+        ),
+    ],
+)
+def test_sec043_fails_unparseable_content_naming_system_masters(block: str) -> None:
+    results = check_aws_auth_system_masters(_aws_auth(mapUsers=block))
+    assert [(r.status, r.resource) for r in results if r.status != "PASS"] == [
+        ("FAIL", "kube-system/aws-auth")
+    ]
+    assert "system:masters" in results[-1].detail
+
+
+def test_sec043_keeps_parsed_finding_next_to_unparseable_content() -> None:
+    configmap = _aws_auth(
+        mapUsers=(
+            "|-\n  - userarn: arn:aws:iam::111122223333:user/platform-admin\n"
+            "    groups:\n      - system:masters\n"
+            "  - userarn: arn:aws:iam::111122223333:user/deploy-readonly\n"
+            '    groups:\n      - "unterminated\n'
+        )
+    )
+    results = check_aws_auth_system_masters(configmap)
+    assert sorted(r.status for r in results) == ["FAIL", "PASS", "WARN"]
+    assert next(r for r in results if r.status == "FAIL").resource == _ADMIN_RES
+
+
+def test_sec043_sanitizes_untrusted_principal_arn() -> None:
+    arn = "arn:aws:iam::111122223333:user/\x1b[31mevil<script>[red]\x00x"
+    configmap = _aws_auth(
+        mapUsers=f'|-\n  - userarn: "{arn}"\n    groups:\n      - system:masters\n'
+    )
+    (results,) = check_aws_auth_system_masters(configmap)
+    safe = "arn:aws:iam::111122223333:user_evil_script_red_x"
+    assert results.resource == f"kube-system/aws-auth/mapUsers/{safe}"
+    assert f"'{safe}'" in results.detail
+
+
+def test_sec043_is_registered_and_run_with_the_other_security_checks() -> None:
+    assert CHECK_DESCRIPTIONS["SEC-043"] == (
+        "security",
+        "HIGH",
+        "aws-auth ConfigMap maps an IAM principal to system:masters",
+    )
+    snapshot = ClusterSnapshot(
+        pods=[],
+        nodes=[],
+        namespaces=[],
+        cluster_role_bindings=[],
+        aws_auth=_aws_auth(
+            mapUsers="|-\n  - userarn: arn:x\n    groups:\n      - system:masters\n"
+        ),
+    )
+    results = run_security_checks(snapshot)
+    assert [r.check_id for r in results] == ["SEC-043"]
