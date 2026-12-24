@@ -29,7 +29,7 @@ echo exit=$?
 Actual output from running `.venv/bin/eks-pulse scan --input-dir tests/fixtures/small-cluster --output /tmp/eks-pulse-report.html`:
 
 ```text
-Overall score: 48.3% (10 PASS, 0 WARN, 11 FAIL)
+Overall score: 48.6% (12 PASS, 0 WARN, 13 FAIL)
 Security: 50.0% | FinOps: 41.7%
 Wrote html scorecard to /tmp/eks-pulse-report.html
 exit=2
@@ -38,12 +38,12 @@ exit=2
 Actual output from running `.venv/bin/eks-pulse scan --input-dir tests/fixtures/small-cluster --format table`:
 
 ```text
-eks-pulse Overall Score: 48.3% (10 PASS, 0 WARN, 11 FAIL) | Gate (80%): FAIL
+eks-pulse Overall Score: 48.6% (12 PASS, 0 WARN, 13 FAIL) | Gate (80%): FAIL
                 Category Summary
 ┏━━━━━━━━━━┳━━━━━━━┳━━━━━━┳━━━━━━┳━━━━━━┳━━━━━━━┓
 ┃ Category ┃ Score ┃ Pass ┃ Warn ┃ Fail ┃ Total ┃
 ┡━━━━━━━━━━╇━━━━━━━╇━━━━━━╇━━━━━━╇━━━━━━╇━━━━━━━┩
-│ Security │ 50.0% │    8 │    0 │    8 │    16 │
+│ Security │ 50.0% │   10 │    0 │   10 │    20 │
 │ FinOps   │ 41.7% │    2 │    0 │    3 │     5 │
 └──────────┴───────┴──────┴──────┴──────┴───────┘
                                                 Node Inventory
@@ -56,7 +56,7 @@ eks-pulse Overall Score: 48.3% (10 PASS, 0 WARN, 11 FAIL) | Gate (80%): FAIL
 │                       │           │           │                     │       │       │ use larger instance  │
 └───────────────────────┴───────────┴───────────┴─────────────────────┴───────┴───────┴──────────────────────┘
 EC2 Spot Share: 50.0% (1/2 active instances)
-                                                Findings (11)
+                                                Findings (13)
 ┏━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
 ┃ Status ┃ Severity ┃ Check   ┃ Resource                              ┃ Detail                               ┃
 ┡━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┩
@@ -75,6 +75,14 @@ EC2 Spot Share: 50.0% (1/2 active instances)
 │        │          │         │                                       │ runAsUser.                           │
 │ FAIL   │ HIGH     │ SEC-004 │ legacy/debug-agent-fail/agent         │ Container does not set               │
 │        │          │         │                                       │ allowPrivilegeEscalation=false.      │
+│ FAIL   │ HIGH     │ SEC-043 │ kube-system/aws-auth/mapRoles/arn:aw… │ aws-auth mapRoles maps IAM principal │
+│        │          │         │                                       │ 'arn:aws:iam::111122223333:role_pla… │
+│        │          │         │                                       │ to 'system:masters', bypassing all   │
+│        │          │         │                                       │ RBAC checks.                         │
+│ FAIL   │ HIGH     │ SEC-043 │ kube-system/aws-auth/mapUsers/arn:aw… │ aws-auth mapUsers maps IAM principal │
+│        │          │         │                                       │ 'arn:aws:iam::111122223333:user_pla… │
+│        │          │         │                                       │ to 'system:masters', bypassing all   │
+│        │          │         │                                       │ RBAC checks.                         │
 │ FAIL   │ MEDIUM   │ FIN-002 │ cluster/ec2-spot                      │ Spot instance share is 50.0% (1/2),  │
 │        │          │         │                                       │ below the 60% threshold.             │
 │ FAIL   │ MEDIUM   │ FIN-004 │ node/ip-10-0-2-20.ec2.internal        │ Kubelet version v1.29.4-eks-0000001  │
@@ -114,11 +122,20 @@ Exact commands executed by `collect_live()` (each saved as raw JSON):
 2. `kubectl get nodes -o json` -> `nodes.json`
 3. `kubectl get namespaces -o json` -> `namespaces.json`
 4. `kubectl get clusterrolebindings -o json` -> `clusterrolebindings.json`
+5. `kubectl get configmap aws-auth -n kube-system -o json --ignore-not-found` -> `configmap_aws_auth.json` (optional)
+
+The `aws-auth` ConfigMap is optional because clusters that grant IAM access through EKS access entries alone do not have one. `--ignore-not-found` makes the fifth command exit successfully with no output on those clusters, so no file is saved and `SEC-043` is skipped. Any other failure of that command (for example an RBAC `Forbidden`) aborts the scan like the four before it.
 
 To include EC2 Spot share scoring in an offline snapshot directory, save AWS EC2 inventory alongside those files as `ec2_instances.json`:
 
 ```bash
 aws ec2 describe-instances --output json > snapshot-dir/ec2_instances.json
+```
+
+To include the `aws-auth` check, save the ConfigMap the same way `--live` does. An absent or empty `configmap_aws_auth.json` is treated like a cluster without the ConfigMap.
+
+```bash
+kubectl get configmap aws-auth -n kube-system -o json --ignore-not-found > snapshot-dir/configmap_aws_auth.json
 ```
 
 Note: live cluster execution is verified in the test suite only by mocking `subprocess.run`; it has not been run against a live EKS cluster during build verification.
@@ -137,15 +154,19 @@ Each check result is weighted by severity (`CRITICAL=4`, `HIGH=3`, `MEDIUM=2`, `
 | `SEC-006` | Security | `MEDIUM` | Pod uses the `default` ServiceAccount without `automountServiceAccountToken: false` |
 | `SEC-007` | Security | `MEDIUM` | Namespace is missing the `pod-security.kubernetes.io/enforce` label (`WARN` if set to `privileged`) |
 | `SEC-008` | Security | `CRITICAL` | `ClusterRoleBinding` grants `cluster-admin` or `system:masters` to a non-system subject |
+| `SEC-043` | Security | `HIGH` | `kube-system/aws-auth` ConfigMap maps an IAM user or role in `mapUsers`/`mapRoles` to `system:masters`; skipped when the ConfigMap is absent |
 | `FIN-001` | FinOps | `MEDIUM` | No node carries a `karpenter.sh/nodepool` label when `--expect-karpenter` is enabled |
 | `FIN-002` | FinOps | `MEDIUM` | Active EC2 Spot instance share is below the `60%` threshold (when `ec2_instances.json` is provided) |
 | `FIN-003` | FinOps | `HIGH` | Node requested CPU or memory exceeds `90%` of `status.allocatable` |
 | `FIN-004` | FinOps | `MEDIUM` | Node kubelet minor version lags the newest node in the cluster |
 
+`SEC-043` reads `data.mapUsers` and `data.mapRoles` line by line instead of adding a YAML dependency. It understands block and flow lists, any key order (including `groups` written before `userarn` or `rolearn`), quoted or plain scalars, and comments. Anything it cannot read is reported against `kube-system/aws-auth` itself: `WARN` normally, or `FAIL` when the unread text names `system:masters`.
+
 ## Limits
 
 - **Static posture only**: `eks-pulse` evaluates point-in-time manifest snapshots. It does not observe runtime behavior, network traffic, audit logs, or admission controller decisions.
-- **No Kubernetes API-server calls**: `eks-pulse` does not embed a Kubernetes client library or talk to the API server directly; `--live` only invokes the four read-only `kubectl get` commands listed above.
+- **No Kubernetes API-server calls**: `eks-pulse` does not embed a Kubernetes client library or talk to the API server directly; `--live` only invokes the five read-only `kubectl get` commands listed above.
+- **Access entries are not evaluated**: `eks-pulse` reads only the `aws-auth` ConfigMap. IAM access granted through EKS access entries is not inspected, so a skipped `SEC-043` is not evidence that no principal holds cluster-admin access.
 - **No vulnerability scanning**: `eks-pulse` does not inspect container images, OS packages, SBOMs, or CVE databases.
 - **Kubelet data comes from the Node object**: kubelet version skew and allocatable capacity are read from `Node.status.nodeInfo.kubeletVersion` and `Node.status.allocatable`, not queried from kubelet endpoints.
 - **Requests-based right-sizing hints**: node CPU and memory percentages compare active pod `resources.requests` against node `status.allocatable`, not real-time utilization metrics from Metrics Server or Prometheus.
