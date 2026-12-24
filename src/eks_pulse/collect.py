@@ -25,6 +25,20 @@ LIVE_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ),
 )
 
+# Optional: absent on clusters that grant IAM access through EKS access entries only.
+AWS_AUTH_FILENAME = "configmap_aws_auth.json"
+AWS_AUTH_COMMAND: tuple[str, ...] = (
+    "kubectl",
+    "get",
+    "configmap",
+    "aws-auth",
+    "-n",
+    "kube-system",
+    "-o",
+    "json",
+    "--ignore-not-found",
+)
+
 EC2_FILENAME = "ec2_instances.json"
 
 _VALID_CONTEXT_RE = re.compile(r"^[A-Za-z0-9._:/@-]+$")
@@ -39,6 +53,7 @@ class ClusterSnapshot:
     namespaces: list[dict[str, Any]]
     cluster_role_bindings: list[dict[str, Any]]
     ec2_instances: list[dict[str, Any]] | None = None
+    aws_auth: dict[str, Any] | None = None
 
 
 def _parse_k8s_list(data: Any, source: Path) -> list[dict[str, Any]]:
@@ -97,6 +112,13 @@ def _parse_ec2_instances(data: Any, source: Path) -> list[dict[str, Any]]:
     return instances
 
 
+def _parse_configmap(data: Any, source: Path) -> dict[str, Any]:
+    """Validate that saved JSON is a single ConfigMap object."""
+    if not isinstance(data, dict):
+        raise ValueError(f"{source}: expected a ConfigMap JSON object")
+    return data
+
+
 def _load_json_file(file_path: Path) -> Any:
     """Read and decode a UTF-8 JSON file with contextual error reporting."""
     try:
@@ -111,7 +133,7 @@ def _load_json_file(file_path: Path) -> Any:
 
 
 def collect_dir(path: str | Path) -> ClusterSnapshot:
-    """Load saved Kubernetes manifests (and optional EC2 JSON) from a directory."""
+    """Load saved Kubernetes manifests (and optional EC2 and aws-auth JSON) from a directory."""
     directory = Path(path)
     if not directory.exists():
         raise FileNotFoundError(f"Input directory does not exist: {directory}")
@@ -132,12 +154,19 @@ def collect_dir(path: str | Path) -> ClusterSnapshot:
         ec2_data = _load_json_file(ec2_path)
         ec2_instances = _parse_ec2_instances(ec2_data, ec2_path)
 
+    aws_auth_path = directory / AWS_AUTH_FILENAME
+    aws_auth: dict[str, Any] | None = None
+    # An empty file is all a saved read of a cluster without aws-auth produces.
+    if aws_auth_path.is_file() and aws_auth_path.stat().st_size:
+        aws_auth = _parse_configmap(_load_json_file(aws_auth_path), aws_auth_path)
+
     return ClusterSnapshot(
         pods=manifests["pods.json"],
         nodes=manifests["nodes.json"],
         namespaces=manifests["namespaces.json"],
         cluster_role_bindings=manifests["clusterrolebindings.json"],
         ec2_instances=ec2_instances,
+        aws_auth=aws_auth,
     )
 
 
@@ -167,7 +196,7 @@ def collect_live(
     destination = Path(output_dir)
     destination.mkdir(parents=True, exist_ok=True)
 
-    for filename, base_argv in LIVE_COMMANDS:
+    for filename, base_argv in (*LIVE_COMMANDS, (AWS_AUTH_FILENAME, AWS_AUTH_COMMAND)):
         argv = list(base_argv)
         if context is not None:
             argv.extend(["--context", context])
@@ -190,6 +219,10 @@ def collect_live(
             ) from exc
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError(f"Command {' '.join(argv)} timed out after {timeout}s") from exc
+
+        if filename == AWS_AUTH_FILENAME and not completed.stdout.strip():
+            (destination / filename).unlink(missing_ok=True)
+            continue
 
         try:
             json.loads(completed.stdout)

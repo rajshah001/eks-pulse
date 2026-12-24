@@ -12,7 +12,13 @@ from typer.testing import CliRunner
 
 from eks_pulse.checks import run_security_checks
 from eks_pulse.cli import app
-from eks_pulse.collect import LIVE_COMMANDS, collect_dir, collect_live
+from eks_pulse.collect import (
+    AWS_AUTH_COMMAND,
+    AWS_AUTH_FILENAME,
+    LIVE_COMMANDS,
+    collect_dir,
+    collect_live,
+)
 from eks_pulse.finops import run_finops_checks
 from eks_pulse.score import compute_score
 
@@ -58,11 +64,12 @@ def test_collect_live_runs_readonly_kubectl_commands_without_shell(tmp_path: Pat
     with patch("eks_pulse.collect.subprocess.run", return_value=fake_completed) as mock_run:
         snapshot = collect_live(tmp_path, context="staging-eks")
 
+    expected_calls = (*LIVE_COMMANDS, (AWS_AUTH_FILENAME, AWS_AUTH_COMMAND))
     assert snapshot.pods == []
-    assert mock_run.call_count == len(LIVE_COMMANDS)
+    assert mock_run.call_count == len(expected_calls)
 
     for call_args, (filename, expected_base) in zip(
-        mock_run.call_args_list, LIVE_COMMANDS, strict=True
+        mock_run.call_args_list, expected_calls, strict=True
     ):
         argv = call_args.args[0]
         kwargs = call_args.kwargs
