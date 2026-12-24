@@ -57,6 +57,11 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
     ),
+    "SEC-043": (
+        "security",
+        "HIGH",
+        "Karpenter EC2NodeClass sets blockDeviceMappings[].ebs.encrypted: false",
+    ),
     "FIN-001": (
         "finops",
         "MEDIUM",
@@ -556,6 +561,50 @@ def check_cluster_admin_bindings(
     return results
 
 
+def check_ec2nodeclass_ebs_encryption(
+    ec2nodeclasses: list[dict[str, Any]] | None,
+) -> list[Result]:
+    """SEC-043: Flag Karpenter EC2NodeClasses that set blockDeviceMappings[].ebs.encrypted: false.
+
+    ``ec2nodeclasses`` is ``None`` when ``karpenter_ec2nodeclasses.json`` was not supplied; an
+    absent or empty list emits no results. Only an exact ``false`` fails, so a mapping without
+    an ``ebs`` block, or with ``encrypted`` omitted or ``true``, passes.
+    """
+    results: list[Result] = []
+    for nodeclass in ec2nodeclasses or []:
+        meta = _as_dict(nodeclass.get("metadata"))
+        name = sanitize_name(meta.get("name"), fallback="unknown-ec2nodeclass")
+        spec = _as_dict(nodeclass.get("spec"))
+
+        unencrypted = [
+            f"blockDeviceMappings[{idx}]"
+            for idx, mapping in enumerate(_as_list(spec.get("blockDeviceMappings")))
+            if _as_dict(_as_dict(mapping).get("ebs")).get("encrypted") is False
+        ]
+
+        if unencrypted:
+            status: Status = "FAIL"
+            detail = (
+                f"EC2NodeClass sets ebs.encrypted=false on {', '.join(unencrypted)}; "
+                "nodes launch with unencrypted EBS volumes."
+            )
+        else:
+            status = "PASS"
+            detail = "EC2NodeClass does not set blockDeviceMappings[].ebs.encrypted=false."
+
+        results.append(
+            Result(
+                check_id="SEC-043",
+                severity="HIGH",
+                resource=format_resource_id("ec2nodeclass", name),
+                status=status,
+                detail=detail,
+                category="security",
+            )
+        )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +616,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_ec2nodeclass_ebs_encryption(snapshot.karpenter_ec2nodeclasses))
     return results

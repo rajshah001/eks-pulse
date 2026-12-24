@@ -12,12 +12,29 @@ from typer.testing import CliRunner
 
 from eks_pulse.checks import run_security_checks
 from eks_pulse.cli import app
-from eks_pulse.collect import LIVE_COMMANDS, collect_dir, collect_live
+from eks_pulse.collect import (
+    KARPENTER_EC2NODECLASSES_FILENAME,
+    KARPENTER_LIVE_COMMAND,
+    LIVE_COMMANDS,
+    collect_dir,
+    collect_live,
+)
 from eks_pulse.finops import run_finops_checks
 from eks_pulse.score import compute_score
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "small-cluster"
 runner = CliRunner()
+
+_EMPTY_LIST_JSON = json.dumps({"apiVersion": "v1", "kind": "List", "items": []})
+_KARPENTER_RESOURCE = "ec2nodeclasses.karpenter.k8s.aws"
+
+
+def _completed_process(stdout: str, stderr: str = "", returncode: int = 0) -> MagicMock:
+    fake = MagicMock(spec=subprocess.CompletedProcess)
+    fake.stdout = stdout
+    fake.stderr = stderr
+    fake.returncode = returncode
+    return fake
 
 
 def test_collect_dir_loads_small_cluster_fixture() -> None:
@@ -48,6 +65,24 @@ def test_collect_dir_allows_missing_optional_ec2_file(tmp_path: Path) -> None:
     assert snapshot.pods == []
 
 
+def test_collect_dir_treats_karpenter_ec2nodeclasses_as_optional(tmp_path: Path) -> None:
+    for filename, _ in LIVE_COMMANDS:
+        (tmp_path / filename).write_text(_EMPTY_LIST_JSON, encoding="utf-8")
+
+    assert collect_dir(tmp_path).karpenter_ec2nodeclasses is None
+
+    nodeclass_path = tmp_path / KARPENTER_EC2NODECLASSES_FILENAME
+    nodeclass_path.write_text(_EMPTY_LIST_JSON, encoding="utf-8")
+    assert collect_dir(tmp_path).karpenter_ec2nodeclasses == []
+
+    nodeclass_path.write_text('{"items": [{"metadata": {"name": "general"}}]}', encoding="utf-8")
+    assert collect_dir(tmp_path).karpenter_ec2nodeclasses == [{"metadata": {"name": "general"}}]
+
+    nodeclass_path.write_text('{"items": "not-a-list"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="'items' must be a JSON array"):
+        collect_dir(tmp_path)
+
+
 def test_collect_live_runs_readonly_kubectl_commands_without_shell(tmp_path: Path) -> None:
     empty_list = json.dumps({"apiVersion": "v1", "kind": "List", "items": []})
     fake_completed = MagicMock(spec=subprocess.CompletedProcess)
@@ -59,10 +94,12 @@ def test_collect_live_runs_readonly_kubectl_commands_without_shell(tmp_path: Pat
         snapshot = collect_live(tmp_path, context="staging-eks")
 
     assert snapshot.pods == []
-    assert mock_run.call_count == len(LIVE_COMMANDS)
+    assert snapshot.karpenter_ec2nodeclasses == []
+    # Four required reads plus the optional Karpenter EC2NodeClass read.
+    assert mock_run.call_count == len(LIVE_COMMANDS) + 1
 
     for call_args, (filename, expected_base) in zip(
-        mock_run.call_args_list, LIVE_COMMANDS, strict=True
+        mock_run.call_args_list, (*LIVE_COMMANDS, KARPENTER_LIVE_COMMAND), strict=True
     ):
         argv = call_args.args[0]
         kwargs = call_args.kwargs
@@ -78,6 +115,65 @@ def test_collect_live_runs_readonly_kubectl_commands_without_shell(tmp_path: Pat
 def test_collect_live_rejects_flag_like_context(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Invalid kubectl context"):
         collect_live(tmp_path, context="--kubeconfig=/etc/passwd")
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        'error: the server doesn\'t have a resource type "ec2nodeclasses" '
+        'in group "karpenter.k8s.aws"\n',
+        "Error from server (NotFound): the server could not find the requested resource\n",
+        "Error from server (NoResourceFound): the server could not find the requested resource\n",
+    ],
+)
+def test_collect_live_skips_karpenter_read_when_crd_is_missing(tmp_path: Path, stderr: str) -> None:
+    stale_path = tmp_path / KARPENTER_EC2NODECLASSES_FILENAME
+    stale_path.write_text('{"items": [{"metadata": {"name": "stale"}}]}', encoding="utf-8")
+
+    def fake_run(argv: list[str], **_kwargs: object) -> MagicMock:
+        if _KARPENTER_RESOURCE in argv:
+            raise subprocess.CalledProcessError(1, argv, stderr=stderr)
+        return _completed_process(_EMPTY_LIST_JSON)
+
+    with patch("eks_pulse.collect.subprocess.run", side_effect=fake_run):
+        snapshot = collect_live(tmp_path)
+
+    assert snapshot.karpenter_ec2nodeclasses is None
+    assert not stale_path.exists()
+
+
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        (
+            subprocess.CalledProcessError(
+                1,
+                ["kubectl"],
+                stderr=(
+                    "Error from server (Forbidden): ec2nodeclasses.karpenter.k8s.aws is forbidden: "
+                    'User "viewer" cannot list resource "ec2nodeclasses" '
+                    'in API group "karpenter.k8s.aws"\n'
+                ),
+            ),
+            r"Command kubectl get ec2nodeclasses\.karpenter\.k8s\.aws -o json failed \(exit 1\): "
+            r"Error from server \(Forbidden\)",
+        ),
+        (subprocess.TimeoutExpired(["kubectl"], 60), "timed out after 60s"),
+    ],
+)
+def test_collect_live_raises_when_karpenter_read_fails_for_another_reason(
+    tmp_path: Path, failure: Exception, message: str
+) -> None:
+    def fake_run(argv: list[str], **_kwargs: object) -> MagicMock:
+        if _KARPENTER_RESOURCE in argv:
+            raise failure
+        return _completed_process(_EMPTY_LIST_JSON)
+
+    with (
+        patch("eks_pulse.collect.subprocess.run", side_effect=fake_run),
+        pytest.raises(RuntimeError, match=message),
+    ):
+        collect_live(tmp_path)
 
 
 def test_cli_exit_code_2_below_min_score_and_writes_report(tmp_path: Path) -> None:

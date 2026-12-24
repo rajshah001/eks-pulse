@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from eks_pulse.checks import (
+    CHECK_DESCRIPTIONS,
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
     check_default_service_account,
+    check_ec2nodeclass_ebs_encryption,
     check_host_namespaces,
     check_namespace_pod_security,
     check_privileged_containers,
@@ -301,3 +303,133 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-043: Karpenter EC2NodeClass with unencrypted EBS block device mappings ---
+
+
+def _ec2nodeclass(
+    name: str,
+    block_device_mappings: list[dict] | None = None,
+    api_version: str | None = "karpenter.k8s.aws/v1",
+) -> dict:
+    nodeclass: dict = {"metadata": {"name": name}}
+    if api_version is not None:
+        nodeclass["apiVersion"] = api_version
+    if block_device_mappings is not None:
+        nodeclass["spec"] = {"blockDeviceMappings": block_device_mappings}
+    return nodeclass
+
+
+def test_sec043_single_high_finding_names_the_unencrypted_ec2nodeclass() -> None:
+    nodeclasses = [
+        _ec2nodeclass(
+            "general-encrypted-clean",
+            [{"deviceName": "/dev/xvda", "ebs": {"volumeSize": "50Gi", "encrypted": True}}],
+        ),
+        _ec2nodeclass(
+            "legacy-unencrypted-fail",
+            [{"deviceName": "/dev/xvda", "ebs": {"volumeSize": "100Gi", "encrypted": False}}],
+        ),
+    ]
+    results = check_ec2nodeclass_ebs_encryption(nodeclasses)
+    by_res = {r.resource: r for r in results}
+
+    assert sorted(by_res) == [
+        "ec2nodeclass/general-encrypted-clean",
+        "ec2nodeclass/legacy-unencrypted-fail",
+    ]
+    assert by_res["ec2nodeclass/general-encrypted-clean"].status == "PASS"
+
+    findings = [r for r in results if r.status != "PASS"]
+    assert len(findings) == 1
+    assert findings[0].resource == "ec2nodeclass/legacy-unencrypted-fail"
+    assert findings[0].check_id == "SEC-043"
+    assert findings[0].severity == "HIGH"
+    assert findings[0].category == "security"
+    assert "blockDeviceMappings[0]" in findings[0].detail
+
+
+def test_sec043_fails_only_on_an_exact_false_in_any_api_version() -> None:
+    nodeclasses = [
+        _ec2nodeclass(
+            "v1beta1-fail", [{"ebs": {"encrypted": False}}], api_version="karpenter.k8s.aws/v1beta1"
+        ),
+        _ec2nodeclass("v1-fail", [{"ebs": {"encrypted": False}}]),
+        _ec2nodeclass("unversioned-fail", [{"ebs": {"encrypted": False}}], api_version=None),
+        _ec2nodeclass("omitted", [{"ebs": {"volumeSize": "50Gi"}}]),
+        _ec2nodeclass("true", [{"ebs": {"encrypted": True}}]),
+        _ec2nodeclass("string-false", [{"ebs": {"encrypted": "false"}}]),
+        _ec2nodeclass("zero", [{"ebs": {"encrypted": 0}}]),
+        _ec2nodeclass("no-ebs", [{"deviceName": "/dev/xvda"}]),
+        _ec2nodeclass("null-ebs", [{"ebs": None}]),
+        _ec2nodeclass("no-mappings"),
+    ]
+    results = check_ec2nodeclass_ebs_encryption(nodeclasses)
+
+    assert sorted(r.resource for r in results if r.status == "FAIL") == [
+        "ec2nodeclass/unversioned-fail",
+        "ec2nodeclass/v1-fail",
+        "ec2nodeclass/v1beta1-fail",
+    ]
+    assert len(results) == len(nodeclasses)
+
+
+def test_sec043_one_finding_per_ec2nodeclass_lists_each_unencrypted_mapping() -> None:
+    nodeclasses = [
+        _ec2nodeclass(
+            "mixed",
+            [
+                {"ebs": {"encrypted": True}},
+                {"ebs": {"encrypted": False}},
+                {"ebs": {"encrypted": False}},
+            ],
+        )
+    ]
+    results = check_ec2nodeclass_ebs_encryption(nodeclasses)
+
+    assert len(results) == 1
+    assert results[0].status == "FAIL"
+    assert "blockDeviceMappings[1]" in results[0].detail
+    assert "blockDeviceMappings[2]" in results[0].detail
+    assert "blockDeviceMappings[0]" not in results[0].detail
+
+
+def test_sec043_emits_nothing_without_ec2nodeclasses_and_passes_bad_shapes() -> None:
+    assert check_ec2nodeclass_ebs_encryption(None) == []
+    assert check_ec2nodeclass_ebs_encryption([]) == []
+
+    results = check_ec2nodeclass_ebs_encryption(
+        [
+            {"metadata": {}},
+            {"metadata": {"name": "no-spec"}},
+            {"metadata": {"name": "not-a-list"}, "spec": {"blockDeviceMappings": "x"}},
+            {"metadata": {"name": "not-an-object"}, "spec": {"blockDeviceMappings": ["x"]}},
+            {
+                "metadata": {"name": "ebs-not-an-object"},
+                "spec": {"blockDeviceMappings": [{"ebs": True}]},
+            },
+        ]
+    )
+    assert [(r.resource, r.status) for r in results] == [
+        ("ec2nodeclass/unknown-ec2nodeclass", "PASS"),
+        ("ec2nodeclass/no-spec", "PASS"),
+        ("ec2nodeclass/not-a-list", "PASS"),
+        ("ec2nodeclass/not-an-object", "PASS"),
+        ("ec2nodeclass/ebs-not-an-object", "PASS"),
+    ]
+
+
+def test_sec043_registry_entry_matches_emitted_severity() -> None:
+    category, severity, description = CHECK_DESCRIPTIONS["SEC-043"]
+    assert category == "security"
+    assert severity == "HIGH"
+    assert "EC2NodeClass" in description
+
+    results = check_ec2nodeclass_ebs_encryption(
+        [
+            _ec2nodeclass("fail", [{"ebs": {"encrypted": False}}]),
+            _ec2nodeclass("clean", [{"ebs": {"encrypted": True}}]),
+        ]
+    )
+    assert {r.severity for r in results} == {severity}
