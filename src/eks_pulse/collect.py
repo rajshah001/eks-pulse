@@ -23,6 +23,7 @@ LIVE_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "clusterrolebindings.json",
         ("kubectl", "get", "clusterrolebindings", "-o", "json"),
     ),
+    ("clusterroles.json", ("kubectl", "get", "clusterroles", "-o", "json")),
 )
 
 EC2_FILENAME = "ec2_instances.json"
@@ -38,6 +39,7 @@ class ClusterSnapshot:
     nodes: list[dict[str, Any]]
     namespaces: list[dict[str, Any]]
     cluster_role_bindings: list[dict[str, Any]]
+    cluster_roles: list[dict[str, Any]]
     ec2_instances: list[dict[str, Any]] | None = None
 
 
@@ -137,6 +139,7 @@ def collect_dir(path: str | Path) -> ClusterSnapshot:
         nodes=manifests["nodes.json"],
         namespaces=manifests["namespaces.json"],
         cluster_role_bindings=manifests["clusterrolebindings.json"],
+        cluster_roles=manifests["clusterroles.json"],
         ec2_instances=ec2_instances,
     )
 
