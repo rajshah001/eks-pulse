@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from eks_pulse.checks import (
+    CHECK_DESCRIPTIONS,
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
     check_default_service_account,
@@ -11,10 +12,13 @@ from eks_pulse.checks import (
     check_privileged_containers,
     check_resource_limits,
     check_run_as_non_root,
+    check_writable_secret_mounts,
     format_resource_id,
+    run_security_checks,
     sanitize_name,
     sanitize_text,
 )
+from eks_pulse.collect import ClusterSnapshot
 
 
 def _pod(
@@ -301,3 +305,193 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-044: Secret/ConfigMap volume mounts without readOnly: true ---
+
+
+def _finding(container: str, kind: str, volume: str, path: str) -> tuple[str, str]:
+    return (
+        f"prod/mixed/{container}/{volume}",
+        f"Container mounts {kind} volume '{volume}' at {path} without readOnly: true.",
+    )
+
+
+def test_sec044_writable_secret_mounts_flags_each_container_kind_per_mount() -> None:
+    pods = [
+        _pod(
+            "mixed",
+            spec={
+                "volumes": [
+                    {"name": "db-credentials", "secret": {"secretName": "db-credentials"}},
+                    {"name": "app-config", "configMap": {"name": "app-config"}},
+                    {"name": "scratch", "emptyDir": {}},
+                ],
+                "containers": [
+                    {
+                        "name": "app",
+                        "volumeMounts": [
+                            {"name": "db-credentials", "mountPath": "/etc/db"},
+                            {"name": "app-config", "mountPath": "/etc/app", "readOnly": False},
+                            {"name": "scratch", "mountPath": "/scratch"},
+                            {"name": "app-config", "mountPath": "/etc/app-ro", "readOnly": True},
+                            {
+                                "name": "db-credentials",
+                                "mountPath": "/etc/db/ca.crt",
+                                "subPath": "ca.crt",
+                            },
+                        ],
+                    }
+                ],
+                "initContainers": [
+                    {
+                        "name": "migrate",
+                        "volumeMounts": [{"name": "db-credentials", "mountPath": "/etc/db"}],
+                    }
+                ],
+                "ephemeralContainers": [
+                    {
+                        "name": "debug",
+                        "volumeMounts": [{"name": "app-config", "mountPath": "/etc/app"}],
+                    }
+                ],
+            },
+        )
+    ]
+    results = check_writable_secret_mounts(pods)
+
+    assert [(r.resource, r.detail) for r in results] == [
+        _finding("app", "Secret", "db-credentials", "/etc/db"),
+        _finding("app", "ConfigMap", "app-config", "/etc/app"),
+        _finding("app", "Secret", "db-credentials", "/etc/db/ca.crt"),
+        _finding("init:migrate", "Secret", "db-credentials", "/etc/db"),
+        _finding("ephemeral:debug", "ConfigMap", "app-config", "/etc/app"),
+    ]
+    assert all(
+        (r.check_id, r.severity, r.status, r.category) == ("SEC-044", "LOW", "FAIL", "security")
+        for r in results
+    )
+
+
+def test_sec044_writable_secret_mounts_clean_pod_and_system_namespaces_yield_nothing() -> None:
+    writable = {
+        "volumes": [{"name": "token", "secret": {"secretName": "token"}}],
+        "containers": [{"name": "app", "volumeMounts": [{"name": "token", "mountPath": "/token"}]}],
+    }
+    clean = {
+        "volumes": [
+            {"name": "tls", "secret": {"secretName": "tls"}},
+            {"name": "cfg", "configMap": {"name": "cfg"}},
+        ],
+        "containers": [
+            {
+                "name": "app",
+                "volumeMounts": [
+                    {"name": "tls", "mountPath": "/tls", "readOnly": True},
+                    {"name": "cfg", "mountPath": "/cfg", "readOnly": True},
+                ],
+            }
+        ],
+    }
+    system_pods = [
+        _pod("agent", namespace=ns, spec=writable)
+        for ns in ("kube-system", "kube-public", "kube-node-lease")
+    ]
+
+    clean_pods = [
+        _pod("clean", spec=clean),
+        _pod("no-volumes", spec={"containers": [{"name": "app"}]}),
+    ]
+    assert check_writable_secret_mounts(clean_pods) == []
+    assert check_writable_secret_mounts(system_pods) == []
+
+
+def test_sec044_writable_secret_mounts_tolerates_malformed_entries() -> None:
+    malformed = [
+        _pod(
+            "bad-shapes",
+            spec={
+                "volumes": "oops",
+                "containers": [{"name": "app", "volumeMounts": {"name": "tls"}}],
+            },
+        ),
+        _pod(
+            "unnamed",
+            spec={
+                "volumes": [{"secret": {}}, "oops", {"name": None, "configMap": {}}],
+                "containers": [
+                    {
+                        "name": "app",
+                        "volumeMounts": [{"mountPath": "/x"}, {"name": ["tls"]}, "oops"],
+                    }
+                ],
+            },
+        ),
+    ]
+    assert check_writable_secret_mounts(malformed) == []
+
+
+def test_sec044_writable_secret_mounts_requires_boolean_true_and_sanitizes_output() -> None:
+    pods = [
+        _pod(
+            "strict",
+            spec={
+                "volumes": [
+                    {"name": "tls", "secret": {"secretName": "tls"}},
+                    {"name": "cfg", "configMap": {"name": "cfg"}},
+                ],
+                "containers": [
+                    {
+                        "name": "app",
+                        "volumeMounts": [
+                            {"name": "tls", "mountPath": "/tls", "readOnly": None},
+                            {"name": "cfg", "readOnly": "true"},
+                        ],
+                    }
+                ],
+            },
+        ),
+        _pod(
+            "unsafe-names",
+            spec={
+                "volumes": [{"name": "<tls>\n", "secret": {"secretName": "tls"}}],
+                "containers": [
+                    {
+                        "name": "app",
+                        "volumeMounts": [{"name": "<tls>\n", "mountPath": "/tls/\x1b[31mevil"}],
+                    }
+                ],
+            },
+        ),
+    ]
+    assert [(r.resource, r.detail) for r in check_writable_secret_mounts(pods)] == [
+        (
+            "prod/strict/app/tls",
+            "Container mounts Secret volume 'tls' at /tls without readOnly: true.",
+        ),
+        (
+            "prod/strict/app/cfg",
+            "Container mounts ConfigMap volume 'cfg' without readOnly: true.",
+        ),
+        (
+            "prod/unsafe-names/app/tls",
+            "Container mounts Secret volume 'tls' at /tls/evil without readOnly: true.",
+        ),
+    ]
+
+
+def test_run_security_checks_includes_sec044() -> None:
+    pod = _pod(
+        "app",
+        spec={
+            "volumes": [{"name": "token", "secret": {"secretName": "token"}}],
+            "containers": [
+                {"name": "api", "volumeMounts": [{"name": "token", "mountPath": "/token"}]}
+            ],
+        },
+    )
+    snapshot = ClusterSnapshot(pods=[pod], nodes=[], namespaces=[], cluster_role_bindings=[])
+
+    sec044 = [r for r in run_security_checks(snapshot) if r.check_id == "SEC-044"]
+    assert [r.resource for r in sec044] == ["prod/app/api/token"]
+    assert CHECK_DESCRIPTIONS["SEC-044"][:2] == ("security", "LOW")
