@@ -78,6 +78,94 @@
       "status": {
         "phase": "Running"
       }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "name": "coredns-clean",
+        "namespace": "kube-system"
+      },
+      "spec": {
+        "nodeName": "ip-10-0-1-10.ec2.internal",
+        "serviceAccountName": "coredns",
+        "hostNetwork": false,
+        "hostPID": false,
+        "hostIPC": false,
+        "securityContext": {
+          "runAsNonRoot": true,
+          "runAsUser": 1000
+        },
+        "containers": [
+          {
+            "name": "coredns",
+            "image": "example.invalid/coredns:1.0.0",
+            "securityContext": {
+              "privileged": false,
+              "allowPrivilegeEscalation": false,
+              "runAsNonRoot": true,
+              "runAsUser": 1000
+            },
+            "resources": {
+              "requests": {
+                "cpu": "100m",
+                "memory": "70Mi"
+              },
+              "limits": {
+                "cpu": "500m",
+                "memory": "256Mi"
+              }
+            }
+          }
+        ]
+      },
+      "status": {
+        "phase": "Running"
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "name": "payments-cron-fail",
+        "namespace": "kube-system"
+      },
+      "spec": {
+        "nodeName": "ip-10-0-1-10.ec2.internal",
+        "serviceAccountName": "payments-cron",
+        "hostNetwork": false,
+        "hostPID": false,
+        "hostIPC": false,
+        "securityContext": {
+          "runAsNonRoot": true,
+          "runAsUser": 1000
+        },
+        "containers": [
+          {
+            "name": "cron",
+            "image": "example.invalid/payments-cron:1.0.0",
+            "securityContext": {
+              "privileged": false,
+              "allowPrivilegeEscalation": false,
+              "runAsNonRoot": true,
+              "runAsUser": 1000
+            },
+            "resources": {
+              "requests": {
+                "cpu": "100m",
+                "memory": "128Mi"
+              },
+              "limits": {
+                "cpu": "200m",
+                "memory": "256Mi"
+              }
+            }
+          }
+        ]
+      },
+      "status": {
+        "phase": "Running"
+      }
     }
   ]
 }

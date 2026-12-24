@@ -29,8 +29,8 @@ echo exit=$?
 Actual output from running `.venv/bin/eks-pulse scan --input-dir tests/fixtures/small-cluster --output /tmp/eks-pulse-report.html`:
 
 ```text
-Overall score: 48.3% (10 PASS, 0 WARN, 11 FAIL)
-Security: 50.0% | FinOps: 41.7%
+Overall score: 66.7% (23 PASS, 0 WARN, 12 FAIL)
+Security: 70.2% | FinOps: 41.7%
 Wrote html scorecard to /tmp/eks-pulse-report.html
 exit=2
 ```
@@ -38,25 +38,25 @@ exit=2
 Actual output from running `.venv/bin/eks-pulse scan --input-dir tests/fixtures/small-cluster --format table`:
 
 ```text
-eks-pulse Overall Score: 48.3% (10 PASS, 0 WARN, 11 FAIL) | Gate (80%): FAIL
+eks-pulse Overall Score: 66.7% (23 PASS, 0 WARN, 12 FAIL) | Gate (80%): FAIL
                 Category Summary
 ┏━━━━━━━━━━┳━━━━━━━┳━━━━━━┳━━━━━━┳━━━━━━┳━━━━━━━┓
 ┃ Category ┃ Score ┃ Pass ┃ Warn ┃ Fail ┃ Total ┃
 ┡━━━━━━━━━━╇━━━━━━━╇━━━━━━╇━━━━━━╇━━━━━━╇━━━━━━━┩
-│ Security │ 50.0% │    8 │    0 │    8 │    16 │
+│ Security │ 70.2% │   21 │    0 │    9 │    30 │
 │ FinOps   │ 41.7% │    2 │    0 │    3 │     5 │
 └──────────┴───────┴──────┴──────┴──────┴───────┘
                                                 Node Inventory
 ┏━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━┳━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━┳━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━┓
 ┃ Node                  ┃ Instance  ┃ NodePool  ┃ Kubelet             ┃ CPU % ┃ Mem % ┃ Hint                 ┃
 ┡━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━╇━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━╇━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━┩
-│ ip-10-0-1-10.ec2.int… │ m6i.large │ general   │ v1.31.2-eks-0000001 │ 25.0% │ 25.0% │ balanced             │
+│ ip-10-0-1-10.ec2.int… │ m6i.large │ general   │ v1.31.2-eks-0000001 │ 35.0% │ 29.8% │ balanced             │
 │ ip-10-0-2-20.ec2.int… │ m5.large  │ unmanaged │ v1.29.4-eks-0000001 │ 95.0% │ 92.8% │ overcommitted        │
 │                       │           │           │                     │       │       │ (>90%); scale out or │
 │                       │           │           │                     │       │       │ use larger instance  │
 └───────────────────────┴───────────┴───────────┴─────────────────────┴───────┴───────┴──────────────────────┘
 EC2 Spot Share: 50.0% (1/2 active instances)
-                                                Findings (11)
+                                                Findings (12)
 ┏━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
 ┃ Status ┃ Severity ┃ Check   ┃ Resource                              ┃ Detail                               ┃
 ┡━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┩
@@ -88,6 +88,9 @@ EC2 Spot Share: 50.0% (1/2 active instances)
 │ FAIL   │ MEDIUM   │ SEC-007 │ namespace/legacy                      │ Namespace is missing the             │
 │        │          │         │                                       │ pod-security.kubernetes.io/enforce   │
 │        │          │         │                                       │ label.                               │
+│ FAIL   │ MEDIUM   │ SEC-042 │ kube-system/payments-cron-fail        │ Pod in system namespace              │
+│        │          │         │                                       │ 'kube-system' lacks a system         │
+│        │          │         │                                       │ component name prefix.               │
 └────────┴──────────┴─────────┴───────────────────────────────────────┴──────────────────────────────────────┘
 exit=2
 ```
@@ -137,6 +140,7 @@ Each check result is weighted by severity (`CRITICAL=4`, `HIGH=3`, `MEDIUM=2`, `
 | `SEC-006` | Security | `MEDIUM` | Pod uses the `default` ServiceAccount without `automountServiceAccountToken: false` |
 | `SEC-007` | Security | `MEDIUM` | Namespace is missing the `pod-security.kubernetes.io/enforce` label (`WARN` if set to `privileged`) |
 | `SEC-008` | Security | `CRITICAL` | `ClusterRoleBinding` grants `cluster-admin` or `system:masters` to a non-system subject |
+| `SEC-042` | Security | `MEDIUM` | Pod runs in `kube-system`, `kube-public`, or `kube-node-lease` without a system-component name prefix (`aws-node`, `coredns`, `csi-`, `kube-apiserver`, `kube-proxy`, `kube-state-metrics`, `metrics-server`) |
 | `FIN-001` | FinOps | `MEDIUM` | No node carries a `karpenter.sh/nodepool` label when `--expect-karpenter` is enabled |
 | `FIN-002` | FinOps | `MEDIUM` | Active EC2 Spot instance share is below the `60%` threshold (when `ec2_instances.json` is provided) |
 | `FIN-003` | FinOps | `HIGH` | Node requested CPU or memory exceeds `90%` of `status.allocatable` |
@@ -150,6 +154,7 @@ Each check result is weighted by severity (`CRITICAL=4`, `HIGH=3`, `MEDIUM=2`, `
 - **Kubelet data comes from the Node object**: kubelet version skew and allocatable capacity are read from `Node.status.nodeInfo.kubeletVersion` and `Node.status.allocatable`, not queried from kubelet endpoints.
 - **Requests-based right-sizing hints**: node CPU and memory percentages compare active pod `resources.requests` against node `status.allocatable`, not real-time utilization metrics from Metrics Server or Prometheus.
 - **Optional EC2 Spot data**: Spot share is only evaluated when an `ec2_instances.json` file from `aws ec2 describe-instances --output json` is present in `--input-dir`.
+- **Name-based system-component exemption**: `SEC-042` recognizes system components in `kube-system`, `kube-public`, and `kube-node-lease` only by pod-name prefix (the list in the table above). Add-ons installed in those namespaces under other names are reported as findings, and a foreign workload named with an exempt prefix is not detected.
 
 ## License
 

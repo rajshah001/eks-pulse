@@ -20,6 +20,15 @@ _MULTI_UNDERSCORE_RE = re.compile(r"_+")
 _WHITESPACE_RE = re.compile(r"\s+")
 
 _SYSTEM_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease"})
+_SYSTEM_COMPONENT_PREFIXES: tuple[str, ...] = (
+    "aws-node",
+    "coredns",
+    "csi-",
+    "kube-apiserver",
+    "kube-proxy",
+    "kube-state-metrics",
+    "metrics-server",
+)
 _ENFORCE_LABEL = "pod-security.kubernetes.io/enforce"
 _VALID_SAFE_PSA_LEVELS = frozenset({"baseline", "restricted"})
 
@@ -56,6 +65,11 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "security",
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
+    ),
+    "SEC-042": (
+        "security",
+        "MEDIUM",
+        "Non-system user workload runs in kube-system, kube-public, or kube-node-lease",
     ),
     "FIN-001": (
         "finops",
@@ -556,6 +570,44 @@ def check_cluster_admin_bindings(
     return results
 
 
+def check_system_namespace_workloads(pods: list[dict[str, Any]]) -> list[Result]:
+    """SEC-042: Flag non-system user workloads in kube-system, kube-public, or kube-node-lease."""
+    results: list[Result] = []
+    for pod in pods:
+        namespace, pod_name, _ = _pod_meta(pod)
+        if namespace not in _SYSTEM_NAMESPACES:
+            continue
+        resource_id = format_resource_id(namespace, pod_name)
+        if pod_name.startswith(_SYSTEM_COMPONENT_PREFIXES):
+            results.append(
+                Result(
+                    check_id="SEC-042",
+                    severity="MEDIUM",
+                    resource=resource_id,
+                    status="PASS",
+                    detail=(
+                        f"Pod in system namespace '{namespace}' has a system component name prefix."
+                    ),
+                    category="security",
+                )
+            )
+        else:
+            results.append(
+                Result(
+                    check_id="SEC-042",
+                    severity="MEDIUM",
+                    resource=resource_id,
+                    status="FAIL",
+                    detail=(
+                        f"Pod in system namespace '{namespace}' lacks a system "
+                        "component name prefix."
+                    ),
+                    category="security",
+                )
+            )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +619,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_system_namespace_workloads(snapshot.pods))
     return results

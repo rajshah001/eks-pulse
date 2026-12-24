@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from typer.testing import CliRunner
 
-from eks_pulse.checks import run_security_checks
+from eks_pulse.checks import CHECK_DESCRIPTIONS, run_security_checks
 from eks_pulse.cli import app
 from eks_pulse.collect import LIVE_COMMANDS, collect_dir, collect_live
 from eks_pulse.finops import run_finops_checks
@@ -22,7 +22,7 @@ runner = CliRunner()
 
 def test_collect_dir_loads_small_cluster_fixture() -> None:
     snapshot = collect_dir(FIXTURE_DIR)
-    assert len(snapshot.pods) == 2
+    assert len(snapshot.pods) == 4
     assert len(snapshot.nodes) == 2
     assert len(snapshot.namespaces) == 2
     assert len(snapshot.cluster_role_bindings) == 2
@@ -160,6 +160,46 @@ def test_cli_json_and_table_formats() -> None:
     assert table_res.stdout.count("eks-pulse Overall Score:") == 1
     assert "Category Summary" in table_res.stdout
     assert "Node Inventory" in table_res.stdout
+    assert "SEC-042" in table_res.stdout
+
+
+def test_cli_output_wires_sec042_from_fixture_and_registry() -> None:
+    json_res = runner.invoke(
+        app,
+        [
+            "scan",
+            "--input-dir",
+            str(FIXTURE_DIR),
+            "--format",
+            "json",
+            "--min-score",
+            "0",
+        ],
+    )
+    assert json_res.exit_code == 0
+    sec042 = {
+        res["resource"]: res
+        for res in json.loads(json_res.stdout)["results"]
+        if res["check_id"] == "SEC-042"
+    }
+    assert sorted(sec042) == ["kube-system/coredns-clean", "kube-system/payments-cron-fail"]
+    assert sec042["kube-system/coredns-clean"]["status"] == "PASS"
+    assert sec042["kube-system/payments-cron-fail"]["status"] == "FAIL"
+
+    html_res = runner.invoke(
+        app,
+        [
+            "scan",
+            "--input-dir",
+            str(FIXTURE_DIR),
+            "--format",
+            "html",
+            "--min-score",
+            "0",
+        ],
+    )
+    assert html_res.exit_code == 0
+    assert CHECK_DESCRIPTIONS["SEC-042"][2] in html_res.stdout
 
 
 def test_end_to_end_html_contains_overall_score_and_all_fail_resources(tmp_path: Path) -> None:
