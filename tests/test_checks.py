@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
+import pytest
+
 from eks_pulse.checks import (
+    CHECK_DESCRIPTIONS,
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
     check_default_service_account,
     check_host_namespaces,
     check_namespace_pod_security,
+    check_node_imdsv2,
     check_privileged_containers,
     check_resource_limits,
     check_run_as_non_root,
     format_resource_id,
+    run_security_checks,
     sanitize_name,
     sanitize_text,
 )
+from eks_pulse.collect import ClusterSnapshot
 
 
 def _pod(
@@ -301,3 +307,111 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-045: EC2 instance does not enforce IMDSv2 ---
+
+
+def _instance(instance_id: str = "i-0", metadata_options: object | None = None) -> dict:
+    """Build an EC2 instance, omitting ``MetadataOptions`` when it is ``None``."""
+    instance: dict = {"InstanceId": instance_id, "State": {"Name": "running"}}
+    if metadata_options is not None:
+        instance["MetadataOptions"] = metadata_options
+    return instance
+
+
+def test_sec045_node_imdsv2_compliant_instance_passes() -> None:
+    (result,) = check_node_imdsv2([_instance("i-required", {"HttpTokens": "required"})])
+
+    assert (result.check_id, result.category, result.severity) == ("SEC-045", "security", "HIGH")
+    assert (result.resource, result.status) == ("instance/i-required", "PASS")
+    assert result.detail == "MetadataOptions.HttpTokens is required, so IMDSv2 is enforced."
+
+
+@pytest.mark.parametrize(
+    ("metadata_options", "reason"),
+    [
+        pytest.param({"HttpTokens": "optional"}, "optional, so IMDSv1 is allowed", id="optional"),
+        # AWS reports a lowercase enum, so only the exact value "required" passes.
+        pytest.param(
+            {"HttpTokens": "Required"}, "Required, so IMDSv1 is allowed", id="case-variant"
+        ),
+        pytest.param(
+            {"HttpTokens": None},
+            "missing, so IMDSv2 enforcement is unverified",
+            id="null-http-tokens",
+        ),
+        pytest.param(
+            {}, "missing, so IMDSv2 enforcement is unverified", id="empty-metadata-options"
+        ),
+        pytest.param(
+            "optional",
+            "missing, so IMDSv2 enforcement is unverified",
+            id="metadata-options-not-an-object",
+        ),
+        pytest.param(
+            None, "missing, so IMDSv2 enforcement is unverified", id="metadata-options-absent"
+        ),
+    ],
+)
+def test_sec045_node_imdsv2_fails_closed_unless_http_tokens_is_required(
+    metadata_options: object | None, reason: str
+) -> None:
+    (result,) = check_node_imdsv2([_instance("i-flagged", metadata_options)])
+
+    assert (result.status, result.severity) == ("FAIL", "HIGH")
+    assert result.detail == f"MetadataOptions.HttpTokens is {reason}."
+
+
+def test_sec045_node_imdsv2_reports_each_instance_in_order_with_sanitized_ids() -> None:
+    instances = [
+        _instance("i-ok", {"HttpTokens": "required"}),
+        _instance("i-legacy", {"HttpTokens": "optional"}),
+        _instance("i-1\n</td>"),
+    ]
+
+    assert [(r.resource, r.status) for r in check_node_imdsv2(instances)] == [
+        ("instance/i-ok", "PASS"),
+        ("instance/i-legacy", "FAIL"),
+        ("instance/i-1_td", "FAIL"),
+    ]
+
+
+def test_sec045_node_imdsv2_sanitizes_http_tokens_in_fail_detail() -> None:
+    (result,) = check_node_imdsv2([_instance("i-evil", {"HttpTokens": "<script>x</script>"})])
+
+    assert result.detail == ("MetadataOptions.HttpTokens is script_x_script, so IMDSv1 is allowed.")
+    assert "<" not in result.detail
+
+
+def test_sec045_node_imdsv2_does_not_crash_on_an_instance_without_an_id() -> None:
+    (result,) = check_node_imdsv2([{}])
+
+    assert (result.resource, result.status) == ("instance/unknown-instance", "FAIL")
+
+
+def test_sec045_is_registered_and_picked_up_by_run_security_checks() -> None:
+    assert CHECK_DESCRIPTIONS["SEC-045"] == (
+        "security",
+        "HIGH",
+        "EKS node instance does not enforce IMDSv2",
+    )
+
+    def _snapshot(ec2_instances: list[dict] | None) -> ClusterSnapshot:
+        return ClusterSnapshot(
+            pods=[],
+            nodes=[],
+            namespaces=[],
+            cluster_role_bindings=[],
+            ec2_instances=ec2_instances,
+        )
+
+    # Without an EC2 inventory the check is skipped, never failed.
+    assert check_node_imdsv2(None) == []
+    assert not any(r.check_id == "SEC-045" for r in run_security_checks(_snapshot(None)))
+    assert not any(r.check_id == "SEC-045" for r in run_security_checks(_snapshot([])))
+
+    results = run_security_checks(_snapshot([_instance("i-legacy", {"HttpTokens": "optional"})]))
+    assert [(r.check_id, r.resource, r.status) for r in results] == [
+        ("SEC-045", "instance/i-legacy", "FAIL")
+    ]
