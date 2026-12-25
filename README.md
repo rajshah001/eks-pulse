@@ -131,7 +131,7 @@ Each check result is weighted by severity (`CRITICAL=4`, `HIGH=3`, `MEDIUM=2`, `
 | --- | --- | --- | --- |
 | `SEC-001` | Security | `CRITICAL` | Container sets `securityContext.privileged: true` (covers regular, init, and ephemeral containers) |
 | `SEC-002` | Security | `HIGH` | Pod sets `hostNetwork`, `hostPID`, or `hostIPC` to `true` |
-| `SEC-003` | Security | `HIGH` | Container lacks `runAsNonRoot: true` or a positive `runAsUser` (inherits pod `securityContext`, fails explicit `runAsUser: 0`) |
+| `SEC-003` | Security | `HIGH` | Container lacks `runAsNonRoot: true` or a positive `runAsUser` (covers regular, init, and ephemeral containers; inherits pod `securityContext`, fails explicit `runAsUser: 0`) |
 | `SEC-004` | Security | `HIGH` | Container does not explicitly set `allowPrivilegeEscalation: false` |
 | `SEC-005` | Security | `MEDIUM` | Container has no `resources.limits` (`FAIL` when empty; `WARN` when only CPU or memory limit is set) |
 | `SEC-006` | Security | `MEDIUM` | Pod uses the `default` ServiceAccount without `automountServiceAccountToken: false` |
@@ -145,6 +145,7 @@ Each check result is weighted by severity (`CRITICAL=4`, `HIGH=3`, `MEDIUM=2`, `
 ## Limits
 
 - **Static posture only**: `eks-pulse` evaluates point-in-time manifest snapshots. It does not observe runtime behavior, network traffic, audit logs, or admission controller decisions.
+- **Pods, not workload templates**: `eks-pulse` evaluates the containers of the Pods listed in `pods.json`. It does not evaluate Deployment, StatefulSet, DaemonSet, Job, or CronJob pod templates, so a workload that has no Pods is not checked.
 - **No Kubernetes API-server calls**: `eks-pulse` does not embed a Kubernetes client library or talk to the API server directly; `--live` only invokes the four read-only `kubectl get` commands listed above.
 - **No vulnerability scanning**: `eks-pulse` does not inspect container images, OS packages, SBOMs, or CVE databases.
 - **Kubelet data comes from the Node object**: kubelet version skew and allocatable capacity are read from `Node.status.nodeInfo.kubeletVersion` and `Node.status.allocatable`, not queried from kubelet endpoints.

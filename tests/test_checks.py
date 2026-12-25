@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from eks_pulse.checks import (
+    CHECK_DESCRIPTIONS,
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
     check_default_service_account,
@@ -12,9 +13,11 @@ from eks_pulse.checks import (
     check_resource_limits,
     check_run_as_non_root,
     format_resource_id,
+    run_security_checks,
     sanitize_name,
     sanitize_text,
 )
+from eks_pulse.collect import ClusterSnapshot
 
 
 def _pod(
@@ -141,11 +144,136 @@ def test_sec003_run_as_non_root_both_outcomes_and_inheritance() -> None:
     ]
     results = check_run_as_non_root(pods)
     by_res = {r.resource: r for r in results}
+    assert len(results) == 5
+    assert {r.check_id for r in results} == {"SEC-003"}
+    assert {r.severity for r in results} == {"HIGH"}
+    assert {r.category for r in results} == {"security"}
     assert by_res["prod/pod-inherited/ok"].status == "PASS"
     assert by_res["prod/pod-inherited/override-root"].status == "FAIL"
+    assert by_res["prod/pod-inherited/override-root"].detail == "Container sets runAsUser=0 (root)."
     assert by_res["prod/uid-only/ok-uid"].status == "PASS"
+    missing_detail = "Container does not set runAsNonRoot=true or a non-zero runAsUser."
     assert by_res["prod/missing/none"].status == "FAIL"
+    assert by_res["prod/missing/none"].detail == missing_detail
     assert by_res["prod/missing/bool-uid"].status == "FAIL"
+    assert by_res["prod/missing/bool-uid"].detail == missing_detail
+
+
+def test_sec003_init_and_ephemeral_containers_are_checked() -> None:
+    pods = [
+        _pod(
+            "mixed",
+            spec={
+                "securityContext": {"runAsNonRoot": True},
+                "containers": [
+                    {"name": "app"},
+                    {"name": "root-app", "securityContext": {"runAsUser": 0}},
+                ],
+                "initContainers": [
+                    {"name": "setup"},
+                    {"name": "root-init", "securityContext": {"runAsUser": 0}},
+                ],
+                "ephemeralContainers": [
+                    {"name": "inspect"},
+                    {"name": "root-debugger", "securityContext": {"runAsUser": 0}},
+                ],
+            },
+        )
+    ]
+    results = check_run_as_non_root(pods)
+    assert len(results) == 6
+    assert {r.resource: r.status for r in results} == {
+        "prod/mixed/app": "PASS",
+        "prod/mixed/root-app": "FAIL",
+        "prod/mixed/init:setup": "PASS",
+        "prod/mixed/init:root-init": "FAIL",
+        "prod/mixed/ephemeral:inspect": "PASS",
+        "prod/mixed/ephemeral:root-debugger": "FAIL",
+    }
+    assert all("runAsUser=0" in r.detail for r in results if r.status == "FAIL")
+
+
+def test_sec003_pod_level_context_is_inherited_and_overridable() -> None:
+    pods = [
+        _pod(
+            "pod-uid",
+            spec={"securityContext": {"runAsUser": 1000}, "containers": [{"name": "app"}]},
+        ),
+        _pod(
+            "pod-non-root",
+            spec={
+                "securityContext": {"runAsNonRoot": True},
+                "containers": [
+                    {"name": "inherits"},
+                    {"name": "opts-out", "securityContext": {"runAsNonRoot": False}},
+                ],
+            },
+        ),
+        _pod(
+            "pod-root",
+            spec={
+                "securityContext": {"runAsUser": 0},
+                "containers": [
+                    {"name": "inherits"},
+                    {"name": "overrides", "securityContext": {"runAsUser": 1000}},
+                ],
+            },
+        ),
+    ]
+    results = check_run_as_non_root(pods)
+    by_res = {r.resource: r for r in results}
+    assert by_res["prod/pod-uid/app"].status == "PASS"
+    assert by_res["prod/pod-non-root/inherits"].status == "PASS"
+    assert by_res["prod/pod-non-root/opts-out"].status == "FAIL"
+    assert by_res["prod/pod-root/inherits"].status == "FAIL"
+    assert by_res["prod/pod-root/inherits"].detail == "Container sets runAsUser=0 (root)."
+    assert by_res["prod/pod-root/overrides"].status == "PASS"
+
+
+def test_sec003_only_boolean_true_and_positive_integers_count() -> None:
+    pods = [
+        _pod(
+            "non-canonical",
+            spec={
+                "containers": [
+                    {"name": "null-uid", "securityContext": {"runAsUser": None}},
+                    {"name": "string-uid", "securityContext": {"runAsUser": "1000"}},
+                    {"name": "negative-uid", "securityContext": {"runAsUser": -1}},
+                    {"name": "string-non-root", "securityContext": {"runAsNonRoot": "true"}},
+                    {"name": "numeric-non-root", "securityContext": {"runAsNonRoot": 1}},
+                    {"name": "boolean-non-root", "securityContext": {"runAsNonRoot": True}},
+                ]
+            },
+        )
+    ]
+    results = check_run_as_non_root(pods)
+    assert {r.resource: r.status for r in results} == {
+        "prod/non-canonical/null-uid": "FAIL",
+        "prod/non-canonical/string-uid": "FAIL",
+        "prod/non-canonical/negative-uid": "FAIL",
+        "prod/non-canonical/string-non-root": "FAIL",
+        "prod/non-canonical/numeric-non-root": "FAIL",
+        "prod/non-canonical/boolean-non-root": "PASS",
+    }
+
+
+def test_sec003_is_catalogued_and_included_in_run_security_checks() -> None:
+    assert CHECK_DESCRIPTIONS["SEC-003"][:2] == ("security", "HIGH")
+
+    snapshot = ClusterSnapshot(
+        pods=[
+            _pod(
+                "root", spec={"containers": [{"name": "app", "securityContext": {"runAsUser": 0}}]}
+            )
+        ],
+        nodes=[],
+        namespaces=[],
+        cluster_role_bindings=[],
+    )
+    sec003 = [r for r in run_security_checks(snapshot) if r.check_id == "SEC-003"]
+    assert [(r.resource, r.status, r.severity) for r in sec003] == [
+        ("prod/root/app", "FAIL", "HIGH")
+    ]
 
 
 # --- SEC-004: allowPrivilegeEscalation: false ---
