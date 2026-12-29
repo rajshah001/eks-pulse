@@ -22,6 +22,20 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _SYSTEM_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease"})
 _ENFORCE_LABEL = "pod-security.kubernetes.io/enforce"
 _VALID_SAFE_PSA_LEVELS = frozenset({"baseline", "restricted"})
+_IRSA_ROLE_ARN_ANNOTATION = "eks.amazonaws.com/role-arn"
+_IRSA_STS_REGIONAL_ANNOTATION = "eks.amazonaws.com/sts-regional-endpoints"
+# Role ARN grammar accepted by the Amazon EKS Pod Identity Webhook.
+_IAM_ROLE_ARN_RE = re.compile(r"^arn:aws[a-z0-9-]*:iam::\d{12}:role/[\w\-/.@+=,]+$", re.ASCII)
+# "admin" or "power user" as a whole word or a CamelCase component of the role path.
+_ADMIN_ROLE_NAME_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:(?i:admin)(?:$|[^a-z0-9]|(?i:istrator))|(?i:power)[-_]?(?i:user))"
+)
+_IRSA_TRUTHY = frozenset({"1", "t", "true"})
+_IRSA_FALSY = frozenset({"0", "f", "false"})
+_SERVICE_ACCOUNT_SUBJECT = "system:serviceaccount"
+# IAM role trust policies name an EKS cluster OIDC issuer through this part of its provider ARN.
+_EKS_OIDC_PROVIDER_MARK = ":oidc-provider/oidc.eks."
+_TRUST_EXACT, _TRUST_NAMESPACE, _TRUST_CLUSTER = range(3)
 
 
 @dataclass(frozen=True)
@@ -56,6 +70,11 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "security",
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
+    ),
+    "SEC-056": (
+        "security",
+        "HIGH",
+        "IRSA ServiceAccount has a risky role annotation or an unscoped IAM role trust policy",
     ),
     "FIN-001": (
         "finops",
@@ -556,6 +575,251 @@ def check_cluster_admin_bindings(
     return results
 
 
+def _text_values(value: Any) -> list[str]:
+    """Return the string items of a policy element that is a scalar or a list."""
+    values = value if isinstance(value, list) else [value]
+    return [item for item in values if isinstance(item, str)]
+
+
+def _allow_statements(statements: Any) -> list[dict[str, Any]]:
+    """Return the Allow statements of a policy Statement element; a missing Effect is Allow."""
+    raw = [statements] if isinstance(statements, dict) else _as_list(statements)
+    return [
+        statement
+        for statement in raw
+        if isinstance(statement, dict) and str(statement.get("Effect", "Allow")).lower() != "deny"
+    ]
+
+
+def _condition_entries(statement: dict[str, Any]) -> list[tuple[str, str, list[str]]]:
+    """Flatten a statement's Condition block into (operator, key, values) tuples."""
+    return [
+        (operator, key, _text_values(value))
+        for operator, pairs in _as_dict(statement.get("Condition")).items()
+        for key, value in _as_dict(pairs).items()
+    ]
+
+
+def _principal_values(statement: dict[str, Any]) -> list[str]:
+    """Flatten a statement's Principal element into its string values."""
+    principal = statement.get("Principal")
+    if isinstance(principal, dict):
+        return [value for entry in principal.values() for value in _text_values(entry)]
+    return _text_values(principal)
+
+
+def _has_wildcard(value: str) -> bool:
+    return "*" in value or "?" in value
+
+
+def _wildcard_match(value: str, text: str) -> bool:
+    """True when ``text`` equals ``value``, treating ``*`` and ``?`` as IAM StringLike wildcards."""
+    pattern = "".join(
+        ".*" if char == "*" else "." if char == "?" else re.escape(char) for char in value
+    )
+    return re.fullmatch(pattern, text, flags=re.DOTALL) is not None
+
+
+def _sub_scope(
+    operator: str, values: list[str], subject: str, namespace: str, name: str
+) -> tuple[int, bool, str | None]:
+    """Return (breadth, covers_subject, widest_pattern) of one ``:sub`` condition entry.
+
+    Values of an exact operator such as StringEquals name single subjects. Values of a
+    pattern operator such as StringLike may wildcard the whole subject, which trusts
+    ServiceAccounts across namespaces, or only the name after a literal
+    ``system:serviceaccount:<namespace>:`` prefix, which stays inside one namespace.
+    """
+    pattern_operator = "like" in operator.lower() or "matches" in operator.lower()
+    breadth = _TRUST_EXACT
+    covers = False
+    widest: str | None = None
+    for value in values:
+        parts = value.split(":")
+        if not pattern_operator or not _has_wildcard(value):
+            covers = covers or value == subject
+            continue
+        inside_namespace = (
+            len(parts) == 4
+            and ":".join(parts[:2]) == _SERVICE_ACCOUNT_SUBJECT
+            and not _has_wildcard(parts[2])
+        )
+        if inside_namespace:
+            breadth = max(breadth, _TRUST_NAMESPACE)
+            covers = covers or (parts[2] == namespace and _wildcard_match(parts[3], name))
+            widest = value
+        else:
+            breadth = _TRUST_CLUSTER
+            covers = covers or _wildcard_match(value, subject)
+    return breadth, covers, widest
+
+
+def _trust_policy_findings(
+    policy: dict[str, Any], subject: str, namespace: str, name: str
+) -> tuple[list[str], list[str]]:
+    """Return (fail, warn) findings for how a role's trust policy scopes ``subject``."""
+    fails: list[str] = []
+    warns: list[str] = []
+    covers_subject = False
+    for idx, statement in enumerate(_allow_statements(policy.get("Statement")), start=1):
+        entries = _condition_entries(statement)
+        sub_entries = [entry for entry in entries if entry[1].lower().endswith(":sub")]
+        where = f"Trust policy Allow statement {idx}"
+
+        if not sub_entries:
+            principals = _principal_values(statement)
+            if any(_has_wildcard(principal) for principal in principals):
+                fails.append(f"{where} has a wildcard Principal and no :sub condition.")
+            elif any(_EKS_OIDC_PROVIDER_MARK in principal for principal in principals):
+                fails.append(
+                    f"{where} has no :sub condition, so every ServiceAccount on the cluster "
+                    "can assume the role."
+                )
+            continue
+
+        scopes = [_sub_scope(op, values, subject, namespace, name) for op, _, values in sub_entries]
+        # Operator blocks must all match, so the narrowest entry bounds the statement.
+        narrowest = min(scopes, key=lambda scope: scope[0])
+        covers_subject = covers_subject or all(scope[1] for scope in scopes)
+        if narrowest[0] == _TRUST_CLUSTER:
+            fails.append(f"{where} scopes :sub with a cluster-wide wildcard.")
+        elif narrowest[0] == _TRUST_NAMESPACE:
+            warns.append(
+                f"{where} scopes :sub with the namespace-wide wildcard "
+                f"'{sanitize_text(narrowest[2] or '', max_len=160)}' instead of one "
+                "ServiceAccount."
+            )
+
+        aud_values = [
+            value for _, key, values in entries if key.lower().endswith(":aud") for value in values
+        ]
+        if not aud_values:
+            warns.append(f"{where} has no :aud condition.")
+        elif all(_has_wildcard(value) for value in aud_values):
+            warns.append(f"{where} scopes :aud with a wildcard.")
+
+    if not covers_subject:
+        warns.append(f"Trust policy does not allow subject '{subject}' to assume the role.")
+    return fails, warns
+
+
+def check_irsa_service_accounts(
+    service_accounts: list[dict[str, Any]] | None,
+    iam_roles: list[dict[str, Any]] | None = None,
+) -> list[Result]:
+    """SEC-056: Flag IRSA ServiceAccounts with risky role annotations or an unscoped trust.
+
+    Only ServiceAccounts annotated with ``eks.amazonaws.com/role-arn`` get a result. The
+    trust policy of the referenced IAM role is evaluated only when ``iam_roles`` (saved
+    ``aws iam list-roles`` output) contains that role.
+    """
+    if service_accounts is None:
+        return []
+
+    trust_policies = {
+        role["Arn"]: _as_dict(role.get("AssumeRolePolicyDocument"))
+        for role in iam_roles or []
+        if isinstance(role, dict) and isinstance(role.get("Arn"), str)
+    }
+
+    results: list[Result] = []
+    for service_account in service_accounts:
+        meta = _as_dict(service_account.get("metadata"))
+        annotations = _as_dict(meta.get("annotations"))
+        raw_arn = annotations.get(_IRSA_ROLE_ARN_ANNOTATION)
+        if not isinstance(raw_arn, str) or not raw_arn.strip():
+            continue
+
+        role_arn = raw_arn.strip()
+        shown_arn = sanitize_text(role_arn, max_len=160)
+        namespace = sanitize_name(meta.get("namespace"), fallback="default")
+        name = sanitize_name(meta.get("name"), fallback="unknown-service-account")
+        fails: list[str] = []
+        warns: list[str] = []
+        notes: list[str] = []
+
+        if name == "default":
+            fails.append(
+                f"Namespace default ServiceAccount is bound to IAM role '{shown_arn}'; every "
+                "Pod that does not select a dedicated ServiceAccount inherits the role."
+            )
+        if _has_wildcard(role_arn):
+            fails.append(f"Role ARN '{shown_arn}' contains a wildcard.")
+        elif not _IAM_ROLE_ARN_RE.fullmatch(role_arn):
+            fails.append(
+                f"Role ARN '{shown_arn}' is not a valid IAM role ARN accepted by the EKS "
+                "pod identity webhook."
+            )
+        else:
+            if _ADMIN_ROLE_NAME_RE.search(role_arn.partition(":role/")[2]):
+                warns.append(
+                    f"Role ARN '{shown_arn}' matches an administrator naming pattern; review "
+                    "the role's attached policies."
+                )
+            if role_arn in trust_policies:
+                policy_fails, policy_warns = _trust_policy_findings(
+                    trust_policies[role_arn],
+                    f"{_SERVICE_ACCOUNT_SUBJECT}:{namespace}:{name}",
+                    namespace,
+                    name,
+                )
+                fails.extend(policy_fails)
+                warns.extend(policy_warns)
+                if not policy_fails and not policy_warns:
+                    notes.append("Trust policy is scoped to this ServiceAccount.")
+            else:
+                notes.append(
+                    "Trust policy not evaluated: "
+                    + (
+                        "role is not present in iam_roles.json."
+                        if iam_roles is not None
+                        else "no iam_roles.json was supplied."
+                    )
+                )
+
+        regional = annotations.get(_IRSA_STS_REGIONAL_ANNOTATION)
+        normalized = regional.lower() if isinstance(regional, str) else None
+        if normalized not in _IRSA_TRUTHY:
+            if normalized in _IRSA_FALSY:
+                warns.append(
+                    f"{_IRSA_STS_REGIONAL_ANNOTATION}={sanitize_text(regional, max_len=32)} "
+                    "opts out of the recommended regional STS endpoints."
+                )
+            elif regional is None:
+                warns.append(
+                    f"ServiceAccount does not set {_IRSA_STS_REGIONAL_ANNOTATION}=true; the STS "
+                    "endpoint depends on the pod identity webhook default."
+                )
+            else:
+                warns.append(
+                    f"ServiceAccount sets an invalid {_IRSA_STS_REGIONAL_ANNOTATION} value "
+                    f"'{sanitize_text(regional, max_len=32)}', which the pod identity "
+                    "webhook ignores."
+                )
+
+        if fails:
+            status: Status = "FAIL"
+            detail = " ".join([*fails, *warns])
+        elif warns:
+            status = "WARN"
+            detail = " ".join(warns)
+        else:
+            status = "PASS"
+            detail = " ".join(notes)
+
+        results.append(
+            Result(
+                check_id="SEC-056",
+                severity="HIGH",
+                resource=format_resource_id("serviceaccount", namespace, name),
+                status=status,
+                detail=detail,
+                category="security",
+            )
+        )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +831,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_irsa_service_accounts(snapshot.service_accounts, snapshot.iam_roles))
     return results
