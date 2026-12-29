@@ -715,4 +715,12 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(
+        check_rbac_pod_exec(
+            snapshot.cluster_roles,
+            snapshot.roles,
+            snapshot.cluster_role_bindings,
+            snapshot.role_bindings,
+        )
+    )
     return results
