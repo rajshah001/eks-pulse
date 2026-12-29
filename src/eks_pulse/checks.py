@@ -22,6 +22,8 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _SYSTEM_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease"})
 _ENFORCE_LABEL = "pod-security.kubernetes.io/enforce"
 _VALID_SAFE_PSA_LEVELS = frozenset({"baseline", "restricted"})
+_TERMINAL_POD_PHASES = frozenset({"Succeeded", "Failed"})
+_ALL_TRAFFIC_CIDRS = frozenset({"0.0.0.0/0", "::/0"})
 
 
 @dataclass(frozen=True)
@@ -56,6 +58,11 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "security",
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
+    ),
+    "SEC-055": (
+        "security",
+        "MEDIUM",
+        "Workload namespace lacks a default-deny ingress/egress NetworkPolicy",
     ),
     "FIN-001": (
         "finops",
@@ -556,6 +563,136 @@ def check_cluster_admin_bindings(
     return results
 
 
+def _is_active_workload(pod: dict[str, Any]) -> bool:
+    """True unless the pod has reached a terminal Succeeded/Failed phase."""
+    phase = _as_dict(pod.get("status")).get("phase")
+    return not (isinstance(phase, str) and phase in _TERMINAL_POD_PHASES)
+
+
+def _policy_effective_types(spec: dict[str, Any]) -> set[str]:
+    """Resolve spec.policyTypes, applying the Kubernetes defaults when omitted.
+
+    An omitted policyTypes list defaults to Ingress, plus Egress when the
+    policy defines any egress rules.
+    """
+    declared = [t for t in _as_list(spec.get("policyTypes")) if isinstance(t, str)]
+    if declared:
+        return {t.capitalize() for t in declared}
+    effective = {"Ingress"}
+    if _as_list(spec.get("egress")):
+        effective.add("Egress")
+    return effective
+
+
+def _rule_allows_all_traffic(rule: Any, peers_key: str) -> bool:
+    """True when a NetworkPolicy rule permits all traffic on all ports.
+
+    A rule allows all traffic when it restricts no ports and either omits the
+    peer field (an absent or empty ``from``/``to`` selects all peers) or names
+    a wildcard peer (an empty peer object or an ``ipBlock`` covering
+    0.0.0.0/0 or ::/0).
+    """
+    if not isinstance(rule, dict):
+        return True
+    if _as_list(rule.get("ports")):
+        return False
+    peers = rule.get(peers_key)
+    if peers is None or not isinstance(peers, list) or not peers:
+        return True
+    for peer in peers:
+        if not isinstance(peer, dict) or not peer:
+            return True
+        if _as_dict(peer.get("ipBlock")).get("cidr") in _ALL_TRAFFIC_CIDRS:
+            return True
+    return False
+
+
+def _namespace_has_default_deny(policies: list[dict[str, Any]], direction: str) -> bool:
+    """True when a namespace-wide policy denies all traffic for one direction.
+
+    A default-deny policy selects all pods (blank ``podSelector: {}``), lists
+    the direction in policyTypes, and defines no allow-all rule for it; a
+    missing rules list denies all traffic by definition.
+    """
+    rules_key = "ingress" if direction == "Ingress" else "egress"
+    peers_key = "from" if direction == "Ingress" else "to"
+    for policy in policies:
+        spec = _as_dict(policy.get("spec"))
+        pod_selector = spec.get("podSelector")
+        if not isinstance(pod_selector, dict) or pod_selector:
+            continue
+        if direction not in _policy_effective_types(spec):
+            continue
+        rules = _as_list(spec.get(rules_key))
+        if not any(_rule_allows_all_traffic(rule, peers_key) for rule in rules):
+            return True
+    return False
+
+
+def check_network_policy_default_deny(
+    pods: list[dict[str, Any]],
+    network_policies: list[dict[str, Any]],
+) -> list[Result]:
+    """SEC-055: Flag workload namespaces without a default-deny NetworkPolicy.
+
+    Skips the kube-system, kube-public, and kube-node-lease namespaces and
+    namespaces with no non-terminal pods. A namespace passes only when a
+    blank-podSelector NetworkPolicy denies both ingress and egress traffic.
+    """
+    policies_by_namespace: dict[str, list[dict[str, Any]]] = {}
+    for policy in network_policies:
+        meta = _as_dict(policy.get("metadata"))
+        ns = sanitize_name(meta.get("namespace"), fallback="default")
+        policies_by_namespace.setdefault(ns, []).append(policy)
+
+    workload_namespaces: list[str] = []
+    seen: set[str] = set()
+    for pod in pods:
+        if not _is_active_workload(pod):
+            continue
+        namespace, _, _ = _pod_meta(pod)
+        if namespace in _SYSTEM_NAMESPACES or namespace in seen:
+            continue
+        seen.add(namespace)
+        workload_namespaces.append(namespace)
+
+    results: list[Result] = []
+    for ns in workload_namespaces:
+        policies = policies_by_namespace.get(ns, [])
+        ingress_deny = _namespace_has_default_deny(policies, "Ingress")
+        egress_deny = _namespace_has_default_deny(policies, "Egress")
+
+        if ingress_deny and egress_deny:
+            status: Status = "PASS"
+            detail = "Namespace has a default-deny NetworkPolicy for ingress and egress."
+        elif not ingress_deny and not egress_deny:
+            status = "FAIL"
+            detail = "Namespace has no default-deny ingress or egress NetworkPolicy."
+        elif ingress_deny:
+            status = "FAIL"
+            detail = (
+                "Namespace has a default-deny ingress NetworkPolicy "
+                "but no default-deny egress NetworkPolicy."
+            )
+        else:
+            status = "FAIL"
+            detail = (
+                "Namespace has a default-deny egress NetworkPolicy "
+                "but no default-deny ingress NetworkPolicy."
+            )
+        results.append(
+            Result(
+                check_id="SEC-055",
+                severity="MEDIUM",
+                resource=format_resource_id("namespace", ns),
+                status=status,
+                detail=detail,
+                category="security",
+            )
+        )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +704,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_network_policy_default_deny(snapshot.pods, snapshot.network_policies))
     return results
