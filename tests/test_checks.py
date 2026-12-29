@@ -1,10 +1,17 @@
-"""Unit tests for Kubernetes security checks and name sanitizing helpers."""
+"""Unit tests for Kubernetes and EKS security checks and name sanitizing helpers."""
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
+import pytest
+
 from eks_pulse.checks import (
+    CHECK_DESCRIPTIONS,
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
+    check_cluster_endpoint_and_logging,
     check_default_service_account,
     check_host_namespaces,
     check_namespace_pod_security,
@@ -12,9 +19,13 @@ from eks_pulse.checks import (
     check_resource_limits,
     check_run_as_non_root,
     format_resource_id,
+    run_security_checks,
     sanitize_name,
     sanitize_text,
 )
+from eks_pulse.collect import ClusterSnapshot
+
+FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
 
 def _pod(
@@ -301,3 +312,226 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-058: EKS control plane logging and public API endpoint ---
+
+
+def _load_cluster_fixture(rel_path: str) -> dict:
+    data = json.loads((FIXTURES_DIR / rel_path).read_text(encoding="utf-8"))
+    return data["cluster"]
+
+
+def test_sec058_is_skipped_without_cluster_data() -> None:
+    assert check_cluster_endpoint_and_logging(None) == []
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "status", "detail"),
+    [
+        (
+            "eks-cluster/cluster.json",
+            "FAIL",
+            "Public API endpoint is unrestricted (publicAccessCidrs: 0.0.0.0/0). "
+            "Control plane logging is disabled for: api, audit, authenticator.",
+        ),
+        (
+            "eks-describe-cluster/pass_private.json",
+            "PASS",
+            "Public API endpoint is disabled (endpointPublicAccess=false). "
+            "Control plane logging is enabled for api, audit, authenticator.",
+        ),
+        (
+            "eks-describe-cluster/pass_private_stale_cidr.json",
+            "PASS",
+            "Public API endpoint is disabled (endpointPublicAccess=false). "
+            "Control plane logging is enabled for api, audit, authenticator.",
+        ),
+        (
+            "eks-describe-cluster/pass_public_restricted.json",
+            "PASS",
+            "Public API endpoint is restricted to publicAccessCidrs: "
+            "198.51.100.7/32, 203.0.113.0/24. "
+            "Control plane logging is enabled for api, audit, authenticator.",
+        ),
+        (
+            "eks-describe-cluster/fail_private_no_audit_logs.json",
+            "FAIL",
+            "Public API endpoint is disabled (endpointPublicAccess=false). "
+            "Control plane logging is disabled for: api, audit, authenticator.",
+        ),
+        (
+            "eks-describe-cluster/fail_ipv6_unrestricted.json",
+            "FAIL",
+            "Public API endpoint is unrestricted (publicAccessCidrs: ::/0, 0.0.0.0/0). "
+            "Control plane logging is enabled for api, audit, authenticator.",
+        ),
+        (
+            "eks-describe-cluster/warn_partial_logging.json",
+            "WARN",
+            "Public API endpoint is restricted to publicAccessCidrs: 203.0.113.0/24. "
+            "Control plane logging is disabled for: api.",
+        ),
+        (
+            "eks-describe-cluster/warn_creating_cluster.json",
+            "WARN",
+            "Could not determine public API endpoint exposure "
+            "(publicAccessCidrs is missing or not a list). "
+            "Control plane logging is enabled for api, audit, authenticator.",
+        ),
+    ],
+)
+def test_sec058_describe_cluster_fixtures(rel_path: str, status: str, detail: str) -> None:
+    cluster = _load_cluster_fixture(rel_path)
+
+    (result,) = check_cluster_endpoint_and_logging(cluster)
+
+    assert result.check_id == "SEC-058"
+    assert result.severity == "HIGH"
+    assert result.category == "security"
+    assert result.status == status
+    assert result.resource == f"cluster/{cluster['name']}"
+    assert result.detail == detail
+
+
+def test_sec058_warns_instead_of_passing_on_missing_or_invalid_config() -> None:
+    all_logs = {"clusterLogging": [{"types": ["api", "audit", "authenticator"], "enabled": True}]}
+    endpoint_cases = {
+        "no resourcesVpcConfig": None,
+        "public access is not a boolean": {
+            "endpointPublicAccess": "true",
+            "publicAccessCidrs": ["0.0.0.0/0"],
+        },
+        "cidrs are not a list": {"endpointPublicAccess": True, "publicAccessCidrs": "0.0.0.0/0"},
+        "a cidr is invalid": {
+            "endpointPublicAccess": True,
+            "publicAccessCidrs": ["203.0.113.0/24", "0.0.0.0/ 0"],
+        },
+    }
+    for label, vpc_config in endpoint_cases.items():
+        cluster: dict = {"name": "edge", "logging": all_logs}
+        if vpc_config is not None:
+            cluster["resourcesVpcConfig"] = vpc_config
+        (result,) = check_cluster_endpoint_and_logging(cluster)
+        assert result.status == "WARN", label
+        assert "Could not determine public API endpoint exposure" in result.detail, label
+
+    for logging in (None, {}, {"clusterLogging": "api,audit"}, {"clusterLogging": {}}):
+        cluster = {"name": "edge", "logging": logging}
+        cluster["resourcesVpcConfig"] = {"endpointPublicAccess": False}
+        (result,) = check_cluster_endpoint_and_logging(cluster)
+        assert result.status == "WARN", logging
+        assert "Could not determine control plane logging" in result.detail, logging
+
+
+def test_sec058_unrestricted_cidr_fails_even_alongside_invalid_entries() -> None:
+    cluster = {
+        "name": "edge",
+        "resourcesVpcConfig": {
+            "endpointPublicAccess": True,
+            "publicAccessCidrs": ["not-a-cidr", "0.0.0.0/0"],
+        },
+        "logging": {
+            "clusterLogging": [{"types": ["api", "audit", "authenticator"], "enabled": True}]
+        },
+    }
+
+    (result,) = check_cluster_endpoint_and_logging(cluster)
+
+    assert result.status == "FAIL"
+    assert result.detail == (
+        "Public API endpoint is unrestricted (publicAccessCidrs: 0.0.0.0/0). "
+        "Control plane logging is enabled for api, audit, authenticator."
+    )
+
+
+def test_sec058_normalizes_cidrs_and_accepts_an_empty_allowlist() -> None:
+    all_logs = {"clusterLogging": [{"types": ["api", "audit", "authenticator"], "enabled": True}]}
+
+    def endpoint_detail(public_access_cidrs: list) -> str:
+        cluster = {
+            "name": "edge",
+            "resourcesVpcConfig": {
+                "endpointPublicAccess": True,
+                "publicAccessCidrs": public_access_cidrs,
+            },
+            "logging": all_logs,
+        }
+        (result,) = check_cluster_endpoint_and_logging(cluster)
+        assert result.status == "PASS", public_access_cidrs
+        return result.detail.removesuffix(
+            " Control plane logging is enabled for api, audit, authenticator."
+        )
+
+    assert endpoint_detail([" 203.0.113.9/24 ", "2001:db8::/32"]) == (
+        "Public API endpoint is restricted to publicAccessCidrs: 203.0.113.0/24, 2001:db8::/32."
+    )
+    assert endpoint_detail([]) == ("Public API endpoint is restricted to publicAccessCidrs: none.")
+
+
+def test_sec058_merges_log_types_across_setups_and_ignores_malformed_entries() -> None:
+    def status_of(cluster_logging: list) -> str:
+        cluster = {
+            "name": "logs",
+            "resourcesVpcConfig": {"endpointPublicAccess": False},
+            "logging": {"clusterLogging": cluster_logging},
+        }
+        (result,) = check_cluster_endpoint_and_logging(cluster)
+        return result.status
+
+    assert (
+        status_of(
+            [
+                {"types": ["audit"], "enabled": True},
+                {"types": ["api", "authenticator", "controllerManager"], "enabled": True},
+            ]
+        )
+        == "PASS"
+    )
+    assert (
+        status_of(
+            [
+                {"types": ["api", "audit", "authenticator"], "enabled": True},
+                "not-an-object",
+                {"types": ["audit"], "enabled": "false"},
+            ]
+        )
+        == "PASS"
+    )
+
+    assert status_of([{"types": ["api", "audit"], "enabled": True}]) == "WARN"
+    assert status_of([{"types": ["audit", "authenticator"], "enabled": True}]) == "WARN"
+
+    assert status_of([{"types": ["API", "Audit", 1], "enabled": True}]) == "FAIL"
+    assert status_of([]) == "FAIL"
+
+
+def test_sec058_sanitizes_cluster_name_in_resource_id() -> None:
+    private = {"resourcesVpcConfig": {"endpointPublicAccess": False}}
+
+    (result,) = check_cluster_endpoint_and_logging({"name": "prod/east\x1b[31m", **private})
+    assert result.resource == "cluster/prod_east"
+
+    (result,) = check_cluster_endpoint_and_logging(private)
+    assert result.resource == "cluster/unknown-cluster"
+
+
+def test_run_security_checks_runs_sec058_only_with_cluster_data() -> None:
+    empty: dict = {"pods": [], "nodes": [], "namespaces": [], "cluster_role_bindings": []}
+    assert run_security_checks(ClusterSnapshot(**empty)) == []
+
+    snapshot = ClusterSnapshot(
+        **empty,
+        cluster={
+            "name": "prod",
+            "resourcesVpcConfig": {"endpointPublicAccess": False},
+            "logging": {"clusterLogging": [{"types": ["audit"], "enabled": False}]},
+        },
+    )
+    results = run_security_checks(snapshot)
+
+    assert [(r.check_id, r.category, r.severity, r.status) for r in results] == [
+        ("SEC-058", "security", "HIGH", "FAIL")
+    ]
+    for result in results:
+        assert CHECK_DESCRIPTIONS[result.check_id][:2] == (result.category, result.severity)

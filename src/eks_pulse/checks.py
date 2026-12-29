@@ -1,10 +1,12 @@
-"""Pure Kubernetes security posture checks and name-sanitizing helpers."""
+"""Pure Kubernetes and EKS security posture checks and name-sanitizing helpers."""
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
+from ipaddress import IPv4Network, IPv6Network
 from typing import Any, Literal
 
 from eks_pulse.collect import ClusterSnapshot
@@ -12,6 +14,7 @@ from eks_pulse.collect import ClusterSnapshot
 Severity = Literal["CRITICAL", "HIGH", "MEDIUM", "LOW"]
 Status = Literal["PASS", "FAIL", "WARN"]
 Category = Literal["security", "finops"]
+_EndpointState = Literal["private", "restricted", "unrestricted", "unknown"]
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -22,6 +25,8 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _SYSTEM_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease"})
 _ENFORCE_LABEL = "pod-security.kubernetes.io/enforce"
 _VALID_SAFE_PSA_LEVELS = frozenset({"baseline", "restricted"})
+_REQUIRED_LOG_TYPES: tuple[str, ...] = ("api", "audit", "authenticator")
+_AUDIT_LOG_TYPE = "audit"
 
 
 @dataclass(frozen=True)
@@ -56,6 +61,12 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "security",
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
+    ),
+    "SEC-058": (
+        "security",
+        "HIGH",
+        "EKS cluster exposes a public API endpoint to 0.0.0.0/0 "
+        "or lacks control plane audit logging",
     ),
     "FIN-001": (
         "finops",
@@ -556,8 +567,121 @@ def check_cluster_admin_bindings(
     return results
 
 
+def _parse_cidr(value: Any) -> IPv4Network | IPv6Network | None:
+    """Parse an untrusted CIDR block, returning None when it is not a valid network."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return ipaddress.ip_network(value.strip(), strict=False)
+    except ValueError:
+        return None
+
+
+def _describe_public_endpoint(vpc_config: dict[str, Any]) -> tuple[_EndpointState, str]:
+    """Classify the cluster's public API endpoint and describe the evidence."""
+    public_access = vpc_config.get("endpointPublicAccess")
+    if public_access is False:
+        return "private", "Public API endpoint is disabled (endpointPublicAccess=false)."
+
+    reason = ""
+    raw_cidrs = vpc_config.get("publicAccessCidrs")
+    if public_access is not True:
+        reason = "endpointPublicAccess is missing or not a boolean"
+    elif not isinstance(raw_cidrs, list):
+        reason = "publicAccessCidrs is missing or not a list"
+    else:
+        valid: list[str] = []
+        unrestricted: list[str] = []
+        for raw_cidr in raw_cidrs:
+            network = _parse_cidr(raw_cidr)
+            if network is None:
+                continue
+            valid.append(str(network))
+            # A /0 prefix (0.0.0.0/0, or ::/0 on dual-stack clusters) allows every address.
+            if network.prefixlen == 0:
+                unrestricted.append(str(network))
+        if unrestricted:
+            return (
+                "unrestricted",
+                "Public API endpoint is unrestricted "
+                f"(publicAccessCidrs: {', '.join(unrestricted)}).",
+            )
+        if len(valid) < len(raw_cidrs):
+            reason = f"publicAccessCidrs has {len(raw_cidrs) - len(valid)} invalid CIDR block(s)"
+        else:
+            return (
+                "restricted",
+                "Public API endpoint is restricted to "
+                f"publicAccessCidrs: {', '.join(valid) or 'none'}.",
+            )
+
+    return "unknown", f"Could not determine public API endpoint exposure ({reason})."
+
+
+def _enabled_log_types(cluster: dict[str, Any]) -> set[str] | None:
+    """Return the enabled control plane log types, or None when the config is missing."""
+    setups = _as_dict(cluster.get("logging")).get("clusterLogging")
+    if not isinstance(setups, list):
+        return None
+
+    enabled: set[str] = set()
+    for raw_setup in setups:
+        setup = _as_dict(raw_setup)
+        if setup.get("enabled") is True:
+            enabled.update(
+                log_type for log_type in _as_list(setup.get("types")) if isinstance(log_type, str)
+            )
+    return enabled
+
+
+def check_cluster_endpoint_and_logging(cluster: dict[str, Any] | None) -> list[Result]:
+    """SEC-058: Flag clusters with an unrestricted public API endpoint or no audit logging."""
+    if cluster is None:
+        return []
+
+    endpoint_state, endpoint_detail = _describe_public_endpoint(
+        _as_dict(cluster.get("resourcesVpcConfig"))
+    )
+    enabled_logs = _enabled_log_types(cluster)
+    if enabled_logs is None:
+        missing_logs = None
+        logging_detail = (
+            "Could not determine control plane logging "
+            "(logging.clusterLogging is missing or not a list)."
+        )
+    else:
+        missing_logs = [
+            log_type for log_type in _REQUIRED_LOG_TYPES if log_type not in enabled_logs
+        ]
+        logging_detail = (
+            f"Control plane logging is disabled for: {', '.join(missing_logs)}."
+            if missing_logs
+            else f"Control plane logging is enabled for {', '.join(_REQUIRED_LOG_TYPES)}."
+        )
+
+    if endpoint_state == "unrestricted" or (
+        missing_logs is not None and _AUDIT_LOG_TYPE in missing_logs
+    ):
+        status: Status = "FAIL"
+    elif endpoint_state == "unknown" or missing_logs is None or missing_logs:
+        status = "WARN"
+    else:
+        status = "PASS"
+
+    return [
+        Result(
+            check_id="SEC-058",
+            severity="HIGH",
+            resource=format_resource_id("cluster", cluster.get("name"), fallback="unknown-cluster"),
+            status=status,
+            detail=f"{endpoint_detail} {logging_detail}",
+            category="security",
+        )
+    ]
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
-    """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
+    """Execute all Kubernetes and EKS security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
     results.extend(check_privileged_containers(snapshot.pods))
     results.extend(check_host_namespaces(snapshot.pods))
@@ -567,4 +691,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_cluster_endpoint_and_logging(snapshot.cluster))
     return results
