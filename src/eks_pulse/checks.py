@@ -22,6 +22,14 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _SYSTEM_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease"})
 _ENFORCE_LABEL = "pod-security.kubernetes.io/enforce"
 _VALID_SAFE_PSA_LEVELS = frozenset({"baseline", "restricted"})
+_POD_EXEC_SUBRESOURCES: tuple[str, ...] = (
+    "pods/exec",
+    "pods/attach",
+    "pods/portforward",
+    "pods/proxy",
+)
+_POD_EXEC_GRANT_VERBS: tuple[str, ...] = ("create", "*")
+_BUILTIN_POD_EXEC_CLUSTER_ROLES: tuple[str, ...] = ("admin", "cluster-admin", "edit")
 
 
 @dataclass(frozen=True)
@@ -56,6 +64,11 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "security",
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
+    ),
+    "SEC-052": (
+        "security",
+        "HIGH",
+        "RBAC role grants pods/exec, attach, portforward, or proxy access",
     ),
     "FIN-001": (
         "finops",
@@ -556,6 +569,141 @@ def check_cluster_admin_bindings(
     return results
 
 
+def _pod_exec_subresources_granted(rule: dict[str, Any]) -> set[str]:
+    """Return the pod exec subresources a PolicyRule grants create (or '*') on."""
+    api_groups = _as_list(rule.get("apiGroups"))
+    resources = _as_list(rule.get("resources"))
+    verbs = _as_list(rule.get("verbs"))
+    if not ("" in api_groups or "*" in api_groups):
+        return set()
+    if not any(verb in _POD_EXEC_GRANT_VERBS for verb in verbs):
+        return set()
+
+    granted: set[str] = set()
+    for resource in resources:
+        if not isinstance(resource, str):
+            continue
+        parent, _, sub = resource.partition("/")
+        matches_all = resource == "*" or sub == "*"
+        if parent in ("pods", "*") and (matches_all or f"pods/{sub}" in _POD_EXEC_SUBRESOURCES):
+            granted.update(_POD_EXEC_SUBRESOURCES if matches_all else (f"pods/{sub}",))
+    return granted
+
+
+def _is_skipped_rbac_role(kind: str, name: Any, namespace: str) -> bool:
+    """Skip system:* roles, built-in admin ClusterRoles, and Roles in system namespaces."""
+    if isinstance(name, str) and name.startswith("system:"):
+        return True
+    if kind == "ClusterRole":
+        return name in _BUILTIN_POD_EXEC_CLUSTER_ROLES
+    return namespace in _SYSTEM_NAMESPACES
+
+
+def _bound_subjects_by_role(
+    cluster_role_bindings: list[dict[str, Any]],
+    role_bindings: list[dict[str, Any]],
+) -> dict[tuple[str, str, str], list[str]]:
+    """Map (role kind, namespace, role name) to the subjects of bindings granting that role."""
+    index: dict[tuple[str, str, str], list[str]] = {}
+    for cluster_scoped, bindings in ((True, cluster_role_bindings), (False, role_bindings)):
+        for binding in bindings:
+            meta = _as_dict(binding.get("metadata"))
+            role_ref = _as_dict(binding.get("roleRef"))
+            kind = role_ref.get("kind")
+            name = role_ref.get("name")
+            if not isinstance(name, str):
+                continue
+            if kind == "ClusterRole":
+                namespace = ""
+            elif kind == "Role" and not cluster_scoped:
+                namespace = sanitize_name(meta.get("namespace"), fallback="default")
+            else:
+                continue
+            index.setdefault((kind, namespace, name), []).extend(
+                _format_subject(subject)
+                for subject in _as_list(binding.get("subjects"))
+                if isinstance(subject, dict)
+            )
+    return index
+
+
+def _join_ordered(items: set[str], order: tuple[str, ...]) -> str:
+    return ", ".join(entry for entry in order if entry in items)
+
+
+def check_rbac_pod_exec(
+    cluster_roles: list[dict[str, Any]],
+    roles: list[dict[str, Any]],
+    cluster_role_bindings: list[dict[str, Any]],
+    role_bindings: list[dict[str, Any]],
+) -> list[Result]:
+    """SEC-052: Flag roles granting create or '*' on pod exec/attach/portforward/proxy subresources.
+
+    Skipped roles (system:*, built-in admin ClusterRoles, system-namespace Roles) emit no result.
+    """
+    bound_subjects = _bound_subjects_by_role(cluster_role_bindings, role_bindings)
+    results: list[Result] = []
+    for kind, items in (("ClusterRole", cluster_roles), ("Role", roles)):
+        for role in items:
+            meta = _as_dict(role.get("metadata"))
+            name = meta.get("name")
+            namespace = sanitize_name(meta.get("namespace"), fallback="default")
+            if _is_skipped_rbac_role(kind, name, namespace):
+                continue
+            name_key = name if isinstance(name, str) else ""
+            safe_name = sanitize_name(name, fallback="unknown-role")
+
+            granted: set[str] = set()
+            verbs: set[str] = set()
+            for raw_rule in _as_list(role.get("rules")):
+                rule = _as_dict(raw_rule)
+                rule_grants = _pod_exec_subresources_granted(rule)
+                if rule_grants:
+                    granted.update(rule_grants)
+                    verbs.update(
+                        verb
+                        for verb in _as_list(rule.get("verbs"))
+                        if verb in _POD_EXEC_GRANT_VERBS
+                    )
+
+            if kind == "ClusterRole":
+                resource_id = format_resource_id("clusterrole", safe_name)
+                scope_key = (kind, "", name_key)
+            else:
+                resource_id = format_resource_id("role", namespace, safe_name)
+                scope_key = (kind, namespace, name_key)
+
+            if granted:
+                subjects = list(dict.fromkeys(bound_subjects.get(scope_key, [])))
+                exposure = (
+                    f"bound to {', '.join(subjects)}"
+                    if subjects
+                    else "not bound to any subject in the snapshot"
+                )
+                status = "FAIL"
+                detail = (
+                    f"{kind} grants {_join_ordered(verbs, _POD_EXEC_GRANT_VERBS)} on "
+                    f"{_join_ordered(granted, _POD_EXEC_SUBRESOURCES)}; {exposure}."
+                )
+            else:
+                status = "PASS"
+                detail = (
+                    f"{kind} does not grant create on pods/exec, pods/attach, "
+                    "pods/portforward, or pods/proxy."
+                )
+            results.append(
+                Result(
+                    check_id="SEC-052",
+                    severity="HIGH",
+                    resource=resource_id,
+                    status=status,
+                    detail=detail,
+                    category="security",
+                )
+            )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +715,12 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(
+        check_rbac_pod_exec(
+            snapshot.cluster_roles,
+            snapshot.roles,
+            snapshot.cluster_role_bindings,
+            snapshot.role_bindings,
+        )
+    )
     return results

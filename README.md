@@ -114,6 +114,11 @@ Exact commands executed by `collect_live()` (each saved as raw JSON):
 2. `kubectl get nodes -o json` -> `nodes.json`
 3. `kubectl get namespaces -o json` -> `namespaces.json`
 4. `kubectl get clusterrolebindings -o json` -> `clusterrolebindings.json`
+5. `kubectl get clusterroles -o json` -> `clusterroles.json`
+6. `kubectl get roles -A -o json` -> `roles.json`
+7. `kubectl get rolebindings -A -o json` -> `rolebindings.json`
+
+All seven commands must succeed; a `kubectl` failure on any of them (for example a `Forbidden` on `clusterroles`) exits with code `1`.
 
 To include EC2 Spot share scoring in an offline snapshot directory, save AWS EC2 inventory alongside those files as `ec2_instances.json`:
 
@@ -121,7 +126,51 @@ To include EC2 Spot share scoring in an offline snapshot directory, save AWS EC2
 aws ec2 describe-instances --output json > snapshot-dir/ec2_instances.json
 ```
 
+`clusterroles.json`, `roles.json`, and `rolebindings.json` are optional in an offline snapshot directory. They feed `SEC-052` only: a directory without them (such as older snapshots or `tests/fixtures/small-cluster`) loads them as empty lists and reports no `SEC-052` results. A file that is present but is not a valid Kubernetes list still fails the scan.
+
 Note: live cluster execution is verified in the test suite only by mocking `subprocess.run`; it has not been run against a live EKS cluster during build verification.
+
+## RBAC Pod-Exec Example (`SEC-052`)
+
+Run against the included synthetic `tests/fixtures/rbac-pod-exec` manifests, an RBAC-focused snapshot with no pods or nodes:
+
+```bash
+eks-pulse scan --input-dir tests/fixtures/rbac-pod-exec --format table
+echo exit=$?
+```
+
+Actual output from running `.venv/bin/eks-pulse scan --input-dir tests/fixtures/rbac-pod-exec --format table`:
+
+```text
+eks-pulse Overall Score: 66.7% (9 PASS, 0 WARN, 5 FAIL) | Gate (80%): FAIL
+                Category Summary
+┏━━━━━━━━━━┳━━━━━━━┳━━━━━━┳━━━━━━┳━━━━━━┳━━━━━━━┓
+┃ Category ┃ Score ┃ Pass ┃ Warn ┃ Fail ┃ Total ┃
+┡━━━━━━━━━━╇━━━━━━━╇━━━━━━╇━━━━━━╇━━━━━━╇━━━━━━━┩
+│ Security │ 66.7% │    9 │    0 │    5 │    14 │
+└──────────┴───────┴──────┴──────┴──────┴───────┘
+                                                 Findings (5)
+┏━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃ Status ┃ Severity ┃ Check   ┃ Resource                        ┃ Detail                                     ┃
+┡━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┩
+│ FAIL   │ HIGH     │ SEC-052 │ clusterrole/ci-exec-debug       │ ClusterRole grants create on pods/exec;    │
+│        │          │         │                                 │ bound to Group:contractors, User:bob,      │
+│        │          │         │                                 │ ServiceAccount:dev/ci-runner.              │
+│ FAIL   │ HIGH     │ SEC-052 │ clusterrole/support-portforward │ ClusterRole grants * on pods/portforward,  │
+│        │          │         │                                 │ pods/proxy; not bound to any subject in    │
+│        │          │         │                                 │ the snapshot.                              │
+│ FAIL   │ HIGH     │ SEC-052 │ role/dev/wildcard-admin         │ Role grants * on pods/exec, pods/attach,   │
+│        │          │         │                                 │ pods/portforward, pods/proxy; bound to     │
+│        │          │         │                                 │ ServiceAccount:dev/deploy-bot.             │
+│ FAIL   │ HIGH     │ SEC-052 │ role/prod/attach-debugger       │ Role grants create on pods/attach; bound   │
+│        │          │         │                                 │ to User:alice.                             │
+│ FAIL   │ MEDIUM   │ SEC-007 │ namespace/dev                   │ Namespace is missing the                   │
+│        │          │         │                                 │ pod-security.kubernetes.io/enforce label.  │
+└────────┴──────────┴─────────┴─────────────────────────────────┴────────────────────────────────────────────┘
+exit=2
+```
+
+`edit`, `system:aggregate-to-edit`, and the `kube-system/exec-helper` Role also grant `pods/exec` in this fixture but are skipped as built-in or system roles, so they produce no result.
 
 ## Checks and Scoring
 
@@ -137,6 +186,7 @@ Each check result is weighted by severity (`CRITICAL=4`, `HIGH=3`, `MEDIUM=2`, `
 | `SEC-006` | Security | `MEDIUM` | Pod uses the `default` ServiceAccount without `automountServiceAccountToken: false` |
 | `SEC-007` | Security | `MEDIUM` | Namespace is missing the `pod-security.kubernetes.io/enforce` label (`WARN` if set to `privileged`) |
 | `SEC-008` | Security | `CRITICAL` | `ClusterRoleBinding` grants `cluster-admin` or `system:masters` to a non-system subject |
+| `SEC-052` | Security | `HIGH` | Non-system `ClusterRole`/`Role` rule grants `create` or `*` on `pods/exec`, `pods/attach`, `pods/portforward`, or `pods/proxy` in the core API group, including `*` and `pods/*` wildcards; `FAIL` detail lists the subjects of matching bindings |
 | `FIN-001` | FinOps | `MEDIUM` | No node carries a `karpenter.sh/nodepool` label when `--expect-karpenter` is enabled |
 | `FIN-002` | FinOps | `MEDIUM` | Active EC2 Spot instance share is below the `60%` threshold (when `ec2_instances.json` is provided) |
 | `FIN-003` | FinOps | `HIGH` | Node requested CPU or memory exceeds `90%` of `status.allocatable` |
@@ -145,11 +195,12 @@ Each check result is weighted by severity (`CRITICAL=4`, `HIGH=3`, `MEDIUM=2`, `
 ## Limits
 
 - **Static posture only**: `eks-pulse` evaluates point-in-time manifest snapshots. It does not observe runtime behavior, network traffic, audit logs, or admission controller decisions.
-- **No Kubernetes API-server calls**: `eks-pulse` does not embed a Kubernetes client library or talk to the API server directly; `--live` only invokes the four read-only `kubectl get` commands listed above.
+- **No Kubernetes API-server calls**: `eks-pulse` does not embed a Kubernetes client library or talk to the API server directly; `--live` only invokes the seven read-only `kubectl get` commands listed above.
 - **No vulnerability scanning**: `eks-pulse` does not inspect container images, OS packages, SBOMs, or CVE databases.
 - **Kubelet data comes from the Node object**: kubelet version skew and allocatable capacity are read from `Node.status.nodeInfo.kubeletVersion` and `Node.status.allocatable`, not queried from kubelet endpoints.
 - **Requests-based right-sizing hints**: node CPU and memory percentages compare active pod `resources.requests` against node `status.allocatable`, not real-time utilization metrics from Metrics Server or Prometheus.
 - **Optional EC2 Spot data**: Spot share is only evaluated when an `ec2_instances.json` file from `aws ec2 describe-instances --output json` is present in `--input-dir`.
+- **RBAC pod-exec scope**: `SEC-052` skips `system:*` roles, the built-in `cluster-admin`/`admin`/`edit` ClusterRoles, and Roles in `kube-system`, `kube-public`, and `kube-node-lease`. It evaluates each role's saved `rules` without expanding aggregation selectors, reports a role that no binding references as a `FAIL`, and is only evaluated when the RBAC manifests are present.
 
 ## License
 

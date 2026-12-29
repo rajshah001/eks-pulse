@@ -10,12 +10,12 @@ from __future__ import annotations
 import json
 import re
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-# Read-only kubectl commands executed by collect_live().
-LIVE_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+# Read-only kubectl commands executed by collect_live(); each saves <filename>.
+REQUIRED_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("pods.json", ("kubectl", "get", "pods", "-A", "-o", "json")),
     ("nodes.json", ("kubectl", "get", "nodes", "-o", "json")),
     ("namespaces.json", ("kubectl", "get", "namespaces", "-o", "json")),
@@ -25,6 +25,15 @@ LIVE_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ),
 )
 
+# RBAC role manifests behind SEC-052; collect_dir() loads an absent one as an empty list.
+OPTIONAL_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("clusterroles.json", ("kubectl", "get", "clusterroles", "-o", "json")),
+    ("roles.json", ("kubectl", "get", "roles", "-A", "-o", "json")),
+    ("rolebindings.json", ("kubectl", "get", "rolebindings", "-A", "-o", "json")),
+)
+
+LIVE_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = REQUIRED_COMMANDS + OPTIONAL_COMMANDS
+
 EC2_FILENAME = "ec2_instances.json"
 
 _VALID_CONTEXT_RE = re.compile(r"^[A-Za-z0-9._:/@-]+$")
@@ -32,13 +41,16 @@ _VALID_CONTEXT_RE = re.compile(r"^[A-Za-z0-9._:/@-]+$")
 
 @dataclass(frozen=True)
 class ClusterSnapshot:
-    """Parsed Kubernetes manifests and optional EC2 instance inventory."""
+    """Parsed Kubernetes manifests, optional RBAC role manifests, and optional EC2 inventory."""
 
     pods: list[dict[str, Any]]
     nodes: list[dict[str, Any]]
     namespaces: list[dict[str, Any]]
     cluster_role_bindings: list[dict[str, Any]]
     ec2_instances: list[dict[str, Any]] | None = None
+    cluster_roles: list[dict[str, Any]] = field(default_factory=list)
+    roles: list[dict[str, Any]] = field(default_factory=list)
+    role_bindings: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _parse_k8s_list(data: Any, source: Path) -> list[dict[str, Any]]:
@@ -111,7 +123,7 @@ def _load_json_file(file_path: Path) -> Any:
 
 
 def collect_dir(path: str | Path) -> ClusterSnapshot:
-    """Load saved Kubernetes manifests (and optional EC2 JSON) from a directory."""
+    """Load saved Kubernetes manifests and optional RBAC role / EC2 JSON from a directory."""
     directory = Path(path)
     if not directory.exists():
         raise FileNotFoundError(f"Input directory does not exist: {directory}")
@@ -119,12 +131,18 @@ def collect_dir(path: str | Path) -> ClusterSnapshot:
         raise NotADirectoryError(f"Input path is not a directory: {directory}")
 
     manifests: dict[str, list[dict[str, Any]]] = {}
-    for filename, _ in LIVE_COMMANDS:
+    for filename, _ in REQUIRED_COMMANDS:
         file_path = directory / filename
         if not file_path.is_file():
             raise FileNotFoundError(f"Missing required manifest file: {file_path}")
         data = _load_json_file(file_path)
         manifests[filename] = _parse_k8s_list(data, file_path)
+
+    for filename, _ in OPTIONAL_COMMANDS:
+        file_path = directory / filename
+        if file_path.is_file():
+            data = _load_json_file(file_path)
+            manifests[filename] = _parse_k8s_list(data, file_path)
 
     ec2_path = directory / EC2_FILENAME
     ec2_instances: list[dict[str, Any]] | None = None
@@ -138,6 +156,9 @@ def collect_dir(path: str | Path) -> ClusterSnapshot:
         namespaces=manifests["namespaces.json"],
         cluster_role_bindings=manifests["clusterrolebindings.json"],
         ec2_instances=ec2_instances,
+        cluster_roles=manifests.get("clusterroles.json", []),
+        roles=manifests.get("roles.json", []),
+        role_bindings=manifests.get("rolebindings.json", []),
     )
 
 
