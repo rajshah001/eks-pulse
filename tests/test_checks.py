@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from eks_pulse.checks import (
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
@@ -9,6 +11,7 @@ from eks_pulse.checks import (
     check_host_namespaces,
     check_namespace_pod_security,
     check_privileged_containers,
+    check_rbac_pod_exec,
     check_resource_limits,
     check_run_as_non_root,
     format_resource_id,
@@ -301,3 +304,173 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-052: RBAC grants on pod exec/attach/portforward/proxy subresources ---
+
+
+def _rbac_rule(api_groups: list[str], resources: list[str], verbs: list[str]) -> dict:
+    return {"apiGroups": api_groups, "resources": resources, "verbs": verbs}
+
+
+def _rbac_role(
+    name: str,
+    rules: list,
+    *,
+    kind: str = "ClusterRole",
+    namespace: str | None = None,
+) -> dict:
+    metadata = {"name": name} if namespace is None else {"name": name, "namespace": namespace}
+    return {"kind": kind, "metadata": metadata, "rules": rules}
+
+
+def test_sec052_rbac_pod_exec_passes_clean_roles_and_skips_system_roles() -> None:
+    cluster_roles = [
+        _rbac_role(
+            "pod-reader", [_rbac_rule([""], ["pods", "services"], ["get", "list", "watch"])]
+        ),
+        _rbac_role("log-reader", [_rbac_rule([""], ["pods", "pods/log"], ["get", "list"])]),
+        _rbac_role("apps-only", [_rbac_rule(["apps"], ["deployments", "pods/exec"], ["create"])]),
+        _rbac_role("read-only-exec", [_rbac_rule([""], ["pods/exec", "pods/attach"], ["get"])]),
+        _rbac_role("pod-writer", [_rbac_rule([""], ["pods", "*/log"], ["*"])]),
+        _rbac_role("system:aggregate-to-edit", [_rbac_rule([""], ["pods/exec"], ["create"])]),
+        _rbac_role("edit", [_rbac_rule([""], ["pods/exec", "pods/attach"], ["create"])]),
+        _rbac_role("admin", [_rbac_rule(["*"], ["*"], ["*"])]),
+        _rbac_role("cluster-admin", [_rbac_rule(["*"], ["*"], ["*"])]),
+    ]
+    roles = [
+        _rbac_role(
+            "deployer",
+            [_rbac_rule([""], ["pods"], ["get", "list"])],
+            kind="Role",
+            namespace="prod",
+        ),
+        _rbac_role(
+            "exec-helper",
+            [_rbac_rule([""], ["pods/exec"], ["create"])],
+            kind="Role",
+            namespace="kube-system",
+        ),
+    ]
+    results = check_rbac_pod_exec(cluster_roles, roles, [], [])
+    by_res = {r.resource: r for r in results}
+    assert set(by_res) == {
+        "clusterrole/pod-reader",
+        "clusterrole/log-reader",
+        "clusterrole/apps-only",
+        "clusterrole/read-only-exec",
+        "clusterrole/pod-writer",
+        "role/prod/deployer",
+    }
+    assert all(r.status == "PASS" for r in results)
+    assert all(
+        (r.check_id, r.severity, r.category) == ("SEC-052", "HIGH", "security") for r in results
+    )
+
+
+def test_sec052_rbac_pod_exec_flags_grants_and_lists_bound_subjects() -> None:
+    cluster_roles = [
+        _rbac_role("ci-exec", [_rbac_rule([""], ["pods/exec"], ["create"])]),
+        _rbac_role("support", [_rbac_rule(["*"], ["pods/proxy", "pods/portforward"], ["*"])]),
+    ]
+    roles = [
+        _rbac_role(
+            "attach-debugger",
+            [_rbac_rule([""], ["pods/attach"], ["create"])],
+            kind="Role",
+            namespace="prod",
+        ),
+        _rbac_role(
+            "attach-debugger",
+            [_rbac_rule([""], ["pods"], ["get"])],
+            kind="Role",
+            namespace="staging",
+        ),
+    ]
+    cluster_role_bindings = [
+        {
+            "metadata": {"name": "ci-exec"},
+            "roleRef": {"kind": "ClusterRole", "name": "ci-exec"},
+            "subjects": [{"kind": "Group", "name": "contractors"}, {"kind": "User", "name": "bob"}],
+        }
+    ]
+    role_bindings = [
+        {
+            "metadata": {"name": "ci-exec", "namespace": "dev"},
+            "roleRef": {"kind": "ClusterRole", "name": "ci-exec"},
+            "subjects": [{"kind": "ServiceAccount", "name": "ci-runner", "namespace": "dev"}],
+        },
+        {
+            "metadata": {"name": "attach-debugger", "namespace": "prod"},
+            "roleRef": {"kind": "Role", "name": "attach-debugger"},
+            "subjects": [{"kind": "User", "name": "alice"}, "not-a-subject"],
+        },
+        {
+            "metadata": {"name": "attach-debugger", "namespace": "staging"},
+            "roleRef": {"kind": "Role", "name": "attach-debugger"},
+            "subjects": [{"kind": "User", "name": "mallory"}],
+        },
+    ]
+    results = check_rbac_pod_exec(cluster_roles, roles, cluster_role_bindings, role_bindings)
+    by_res = {r.resource: r for r in results}
+
+    assert by_res["clusterrole/ci-exec"].status == "FAIL"
+    assert by_res["clusterrole/ci-exec"].detail == (
+        "ClusterRole grants create on pods/exec; "
+        "bound to Group:contractors, User:bob, ServiceAccount:dev/ci-runner."
+    )
+    assert by_res["clusterrole/support"].status == "FAIL"
+    assert by_res["clusterrole/support"].detail == (
+        "ClusterRole grants * on pods/portforward, pods/proxy; "
+        "not bound to any subject in the snapshot."
+    )
+    assert by_res["role/prod/attach-debugger"].status == "FAIL"
+    assert by_res["role/prod/attach-debugger"].detail == (
+        "Role grants create on pods/attach; bound to User:alice."
+    )
+    # A RoleBinding only grants same-namespace Roles: mallory binds the staging role, not prod's.
+    assert by_res["role/staging/attach-debugger"].status == "PASS"
+
+
+@pytest.mark.parametrize("resource", ["pods/exec", "pods/*", "*/attach", "*/*", "*"])
+@pytest.mark.parametrize("api_group", ["", "*"])
+@pytest.mark.parametrize("verb", ["create", "*"])
+def test_sec052_rbac_pod_exec_matches_wildcard_rule_forms(
+    resource: str, api_group: str, verb: str
+) -> None:
+    role = _rbac_role("r", [_rbac_rule([api_group], [resource], [verb])])
+    assert check_rbac_pod_exec([role], [], [], [])[0].status == "FAIL"
+
+
+def test_sec052_rbac_pod_exec_evaluates_namespaced_roles_named_like_builtins() -> None:
+    role = _rbac_role(
+        "edit", [_rbac_rule([""], ["pods/exec"], ["create"])], kind="Role", namespace="prod"
+    )
+    results = check_rbac_pod_exec([], [role], [], [])
+    assert [(r.resource, r.status) for r in results] == [("role/prod/edit", "FAIL")]
+
+
+def test_sec052_rbac_pod_exec_tolerates_malformed_manifests_and_empty_inputs() -> None:
+    assert check_rbac_pod_exec([], [], [], []) == []
+
+    cluster_roles = [
+        {"metadata": {"name": "no-rules"}},
+        {"metadata": {"name": "rules-not-a-list"}, "rules": {"apiGroups": [""]}},
+        {
+            "metadata": {"name": "junk-rule"},
+            "rules": [
+                "not-a-rule",
+                None,
+                {
+                    "apiGroups": [""],
+                    "resources": [None, 7, "pods/exec"],
+                    "verbs": [{"v": 1}, "create"],
+                },
+            ],
+        },
+        {"metadata": {"name": ["unhashable-name"]}, "rules": []},
+    ]
+    roles = [{"rules": [{"resources": ["pods/exec"], "verbs": ["create"]}]}]
+    bindings = [{"roleRef": {"kind": "ClusterRole", "name": ["unhashable"]}}]
+    results = check_rbac_pod_exec(cluster_roles, roles, bindings, [])
+    assert [r.status for r in results] == ["PASS", "PASS", "FAIL", "PASS", "PASS"]
