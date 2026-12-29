@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from eks_pulse.checks import Result
-from eks_pulse.render import render_html, render_json
+from eks_pulse.render import render_html, render_json, render_table
 from eks_pulse.score import compute_score
 
 
@@ -112,3 +112,11 @@ def test_render_json_structure() -> None:
     payload = render_json(results, summary, min_score=80.0)
     assert '"overall_score": 100.0' in payload
     assert '"gate_passed": true' in payload
+
+
+def test_render_table_prints_markup_like_detail_text_verbatim() -> None:
+    # A detail is data: Rich markup inside it must neither crash nor rewrite the report.
+    detail = "Quoted value '[/red] [link=http://example.invalid]x[/link]' is not valid."
+    results = [Result("SEC-001", "CRITICAL", "prod/pod/app", "FAIL", detail, "security")]
+    table = render_table(results, compute_score(results), min_score=80.0, width=200)
+    assert detail in table

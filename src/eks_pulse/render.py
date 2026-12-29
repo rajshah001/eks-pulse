@@ -449,13 +449,18 @@ def render_table(
     min_score: float | None = None,
     width: int = 110,
 ) -> str:
-    """Render a concise terminal-friendly Rich table summary as text."""
+    """Render a concise terminal-friendly Rich table summary as text.
+
+    Every cell is data, so Rich markup is never parsed: a finding that quotes
+    ``[/red]`` must print verbatim instead of raising or being restyled.
+    """
     console = Console(
         file=io.StringIO(),
         record=True,
         width=width,
         force_terminal=False,
         color_system=None,
+        markup=False,
     )
 
     gate_note = ""
