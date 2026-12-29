@@ -57,7 +57,7 @@ def scan(
         Path | None,
         typer.Option(
             "--input-dir",
-            help="Directory containing saved Kubernetes/EC2 JSON manifests "
+            help="Directory containing saved Kubernetes/EC2/EKS JSON manifests "
             "(or output directory when --live is set).",
         ),
     ] = None,

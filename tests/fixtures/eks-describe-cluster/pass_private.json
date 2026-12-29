@@ -1,0 +1,65 @@
+{
+  "cluster": {
+    "name": "prod-private",
+    "arn": "arn:aws:eks:us-east-1:111122223333:cluster/prod-private",
+    "createdAt": "2025-03-04T09:15:00.000000+00:00",
+    "version": "1.31",
+    "endpoint": "https://0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e.gr7.us-east-1.eks.amazonaws.com",
+    "roleArn": "arn:aws:iam::111122223333:role/amazon-eks-service-role-us-east-1",
+    "resourcesVpcConfig": {
+      "subnetIds": [
+        "subnet-0a1b2c3d4e5f67891",
+        "subnet-0a1b2c3d4e5f67892"
+      ],
+      "securityGroupIds": [
+        "sg-0a1b2c3d4e5f67893"
+      ],
+      "clusterSecurityGroupId": "sg-0a1b2c3d4e5f67893",
+      "vpcId": "vpc-0a1b2c3d4e5f67894",
+      "endpointPublicAccess": false,
+      "endpointPrivateAccess": true,
+      "publicAccessCidrs": []
+    },
+    "kubernetesNetworkConfig": {
+      "serviceIpv4Cidr": "172.20.0.0/16",
+      "ipFamily": "ipv4"
+    },
+    "logging": {
+      "clusterLogging": [
+        {
+          "types": [
+            "api",
+            "audit",
+            "authenticator"
+          ],
+          "enabled": true
+        },
+        {
+          "types": [
+            "controllerManager",
+            "scheduler"
+          ],
+          "enabled": false
+        }
+      ]
+    },
+    "identity": {
+      "oidc": {
+        "issuer": "https://oidc.eks.us-east-1.amazonaws.com/id/0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e"
+      }
+    },
+    "status": "ACTIVE",
+    "certificateAuthority": {
+      "data": "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCkVYQU1QTEUKLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo="
+    },
+    "platformVersion": "eks-0a1b2c3d",
+    "tags": {
+      "Environment": "prod",
+      "Team": "platform"
+    },
+    "accessConfig": {
+      "authenticationMode": "API_AND_CONFIG_MAP",
+      "bootstrapClusterCreatorAdminPermissions": true
+    }
+  }
+}
