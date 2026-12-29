@@ -26,6 +26,7 @@ def test_collect_dir_loads_small_cluster_fixture() -> None:
     assert len(snapshot.nodes) == 2
     assert len(snapshot.namespaces) == 2
     assert len(snapshot.cluster_role_bindings) == 2
+    assert len(snapshot.network_policies) == 2
     assert snapshot.ec2_instances is not None
     assert len(snapshot.ec2_instances) == 2
 

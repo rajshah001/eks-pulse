@@ -8,6 +8,7 @@ from eks_pulse.checks import (
     check_default_service_account,
     check_host_namespaces,
     check_namespace_pod_security,
+    check_network_policy_default_deny,
     check_privileged_containers,
     check_resource_limits,
     check_run_as_non_root,
@@ -25,6 +26,26 @@ def _pod(
     return {
         "metadata": {"name": name, "namespace": namespace},
         "spec": spec or {},
+    }
+
+
+def _netpol(
+    name: str = "default-deny-all",
+    namespace: str = "prod",
+    spec: dict | None = None,
+) -> dict:
+    if spec is None:
+        spec = {
+            "podSelector": {},
+            "policyTypes": ["Ingress", "Egress"],
+            "ingress": [],
+            "egress": [],
+        }
+    return {
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {"name": name, "namespace": namespace},
+        "spec": spec,
     }
 
 
@@ -301,3 +322,137 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-055: default-deny NetworkPolicy per workload namespace ---
+
+
+def test_sec055_default_deny_pass_and_missing_directions() -> None:
+    pods = [
+        _pod("api", namespace="payments"),
+        _pod("worker", namespace="ingress-only"),
+        _pod("web", namespace="egress-only"),
+        _pod("batch", namespace="legacy"),
+    ]
+    netpols = [
+        _netpol(namespace="payments"),
+        _netpol(
+            namespace="ingress-only",
+            spec={"podSelector": {}, "policyTypes": ["Ingress"], "ingress": []},
+        ),
+        _netpol(
+            namespace="egress-only",
+            spec={"podSelector": {}, "policyTypes": ["Egress"], "egress": []},
+        ),
+    ]
+    results = check_network_policy_default_deny(pods, netpols)
+    by_res = {r.resource: r for r in results}
+    assert by_res["namespace/payments"].status == "PASS"
+    assert by_res["namespace/payments"].severity == "MEDIUM"
+    assert "ingress and egress" in by_res["namespace/payments"].detail
+    assert by_res["namespace/ingress-only"].status == "FAIL"
+    assert "no default-deny egress" in by_res["namespace/ingress-only"].detail
+    assert by_res["namespace/egress-only"].status == "FAIL"
+    assert "no default-deny ingress" in by_res["namespace/egress-only"].detail
+    assert by_res["namespace/legacy"].status == "FAIL"
+    assert "no default-deny ingress or egress" in by_res["namespace/legacy"].detail
+
+
+def test_sec055_allow_all_rules_and_partial_selectors_do_not_count() -> None:
+    pods = [
+        _pod("api", namespace="wide-open"),
+        _pod("web", namespace="subset-only"),
+        _pod("db", namespace="open-egress"),
+    ]
+    netpols = [
+        # Looks like a default-deny but its empty rules allow all traffic.
+        _netpol(
+            namespace="wide-open",
+            spec={
+                "podSelector": {},
+                "policyTypes": ["Ingress", "Egress"],
+                "ingress": [{}],
+                "egress": [{}],
+            },
+        ),
+        # Selects only pods with a label, not the whole namespace.
+        _netpol(
+            namespace="subset-only",
+            spec={
+                "podSelector": {"matchLabels": {"app": "web"}},
+                "policyTypes": ["Ingress", "Egress"],
+                "ingress": [],
+                "egress": [],
+            },
+        ),
+        # Egress allows every destination on every port; ingress stays denied.
+        _netpol(
+            namespace="open-egress",
+            spec={
+                "podSelector": {},
+                "policyTypes": ["Ingress", "Egress"],
+                "ingress": [],
+                "egress": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0"}}]}],
+            },
+        ),
+    ]
+    results = check_network_policy_default_deny(pods, netpols)
+    by_res = {r.resource: r for r in results}
+    assert by_res["namespace/wide-open"].status == "FAIL"
+    assert "no default-deny ingress or egress" in by_res["namespace/wide-open"].detail
+    assert by_res["namespace/subset-only"].status == "FAIL"
+    assert by_res["namespace/open-egress"].status == "FAIL"
+    assert "no default-deny egress" in by_res["namespace/open-egress"].detail
+
+
+def test_sec055_excludes_system_and_workload_free_namespaces() -> None:
+    completed = _pod("completed-job", namespace="idle")
+    completed["status"] = {"phase": "Succeeded"}
+    pods = [
+        _pod("coredns", namespace="kube-system"),
+        _pod("metrics", namespace="kube-public"),
+        _pod("lease-agent", namespace="kube-node-lease"),
+        completed,
+        _pod("app", namespace="prod"),
+    ]
+    results = check_network_policy_default_deny(pods, [])
+    assert [r.resource for r in results] == ["namespace/prod"]
+    assert results[0].status == "FAIL"
+
+
+def test_sec055_policytypes_defaulting_and_malformed_policies() -> None:
+    pods = [_pod("api", namespace="prod")]
+
+    # Omitted policyTypes defaults to Ingress only when no egress rules exist.
+    ingress_defaulted = _netpol(
+        name="ingress-by-default",
+        spec={"podSelector": {}, "ingress": []},
+    )
+    results = check_network_policy_default_deny(pods, [ingress_defaulted])
+    by_res = {r.resource: r for r in results}
+    assert by_res["namespace/prod"].status == "FAIL"
+    assert "no default-deny egress" in by_res["namespace/prod"].detail
+
+    # Omitted policyTypes covers Egress too when egress rules are present.
+    egress_defaulted = _netpol(
+        name="egress-rules-present",
+        spec={
+            "podSelector": {},
+            "ingress": [],
+            "egress": [{"to": [{"ipBlock": {"cidr": "10.0.0.0/8"}}]}],
+        },
+    )
+    results = check_network_policy_default_deny(pods, [egress_defaulted])
+    by_res = {r.resource: r for r in results}
+    assert by_res["namespace/prod"].status == "PASS"
+
+    # Malformed policy objects must not crash or grant coverage.
+    malformed = [
+        {"metadata": None},
+        {"metadata": {"namespace": "prod"}, "spec": "not-a-dict"},
+        {"metadata": {"namespace": "prod"}},
+    ]
+    results = check_network_policy_default_deny(pods, malformed)
+    by_res = {r.resource: r for r in results}
+    assert by_res["namespace/prod"].status == "FAIL"
+    assert "no default-deny ingress or egress" in by_res["namespace/prod"].detail
