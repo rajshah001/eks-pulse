@@ -121,7 +121,18 @@ To include EC2 Spot share scoring in an offline snapshot directory, save AWS EC2
 aws ec2 describe-instances --output json > snapshot-dir/ec2_instances.json
 ```
 
-Note: live cluster execution is verified in the test suite only by mocking `subprocess.run`; it has not been run against a live EKS cluster during build verification.
+To include `SEC-059` (EKS Pod Identity associations and their IAM role trust policies), save two more exports in the same directory. Only `describe-pod-identity-association` returns an association's `iamRole`, so the associations file is assembled from per-association describe output. `tests/fixtures/pod-identity` holds a filled-in example.
+
+```bash
+aws iam list-roles --output json > snapshot-dir/iam_roles.json
+for id in $(aws eks list-pod-identity-associations --cluster-name "$CLUSTER" --query 'associations[].associationId' --output text); do
+  aws eks describe-pod-identity-association --cluster-name "$CLUSTER" --association-id "$id" --query association --output json
+done | jq -s '{associations: .}' > snapshot-dir/podidentityassociations.json
+```
+
+`eks-pulse` never runs the `aws` CLI itself. `SEC-059` is skipped unless `podidentityassociations.json` is present; with the file present and no associations, it passes.
+
+Note: live cluster execution is verified in the test suite only by mocking `subprocess.run`; it has not been run against a live EKS cluster during build verification. The `aws` commands above were not executed during build verification either; the parsers and `SEC-059` are exercised against the committed fixtures.
 
 ## Checks and Scoring
 
@@ -137,6 +148,7 @@ Each check result is weighted by severity (`CRITICAL=4`, `HIGH=3`, `MEDIUM=2`, `
 | `SEC-006` | Security | `MEDIUM` | Pod uses the `default` ServiceAccount without `automountServiceAccountToken: false` |
 | `SEC-007` | Security | `MEDIUM` | Namespace is missing the `pod-security.kubernetes.io/enforce` label (`WARN` if set to `privileged`) |
 | `SEC-008` | Security | `CRITICAL` | `ClusterRoleBinding` grants `cluster-admin` or `system:masters` to a non-system subject |
+| `SEC-059` | Security | `HIGH` | Pod Identity association's IAM role trusts `pods.eks.amazonaws.com` without a restrictive `aws:SourceAccount`/`aws:SourceArn` condition, or trusts a wildcard principal, or the association binds the `default` ServiceAccount in a system namespace or a `cluster-admin`-bound ServiceAccount (`WARN` when the trust policy cannot be evaluated or `default` is used elsewhere) |
 | `FIN-001` | FinOps | `MEDIUM` | No node carries a `karpenter.sh/nodepool` label when `--expect-karpenter` is enabled |
 | `FIN-002` | FinOps | `MEDIUM` | Active EC2 Spot instance share is below the `60%` threshold (when `ec2_instances.json` is provided) |
 | `FIN-003` | FinOps | `HIGH` | Node requested CPU or memory exceeds `90%` of `status.allocatable` |
@@ -150,6 +162,7 @@ Each check result is weighted by severity (`CRITICAL=4`, `HIGH=3`, `MEDIUM=2`, `
 - **Kubelet data comes from the Node object**: kubelet version skew and allocatable capacity are read from `Node.status.nodeInfo.kubeletVersion` and `Node.status.allocatable`, not queried from kubelet endpoints.
 - **Requests-based right-sizing hints**: node CPU and memory percentages compare active pod `resources.requests` against node `status.allocatable`, not real-time utilization metrics from Metrics Server or Prometheus.
 - **Optional EC2 Spot data**: Spot share is only evaluated when an `ec2_instances.json` file from `aws ec2 describe-instances --output json` is present in `--input-dir`.
+- **Pod Identity trust scope**: `SEC-059` reads only the `AssumeRolePolicyDocument` of each association's role, and judges only statements that let `pods.eks.amazonaws.com` call `sts:AssumeRole`. A statement is restrictive when it has an `aws:SourceAccount` condition without wildcards or an `aws:SourceArn` condition whose account segment is fixed. It does not read the role's permission policies, trust granted to other principals, or namespaced `RoleBinding`s, and it is skipped unless `podidentityassociations.json` is present.
 
 ## License
 
