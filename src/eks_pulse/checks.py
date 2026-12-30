@@ -57,6 +57,11 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
     ),
+    "SEC-060": (
+        "security",
+        "HIGH",
+        "Karpenter EC2NodeClass/NodePool launches nodes with insecure settings",
+    ),
     "FIN-001": (
         "finops",
         "MEDIUM",
@@ -556,6 +561,197 @@ def check_cluster_admin_bindings(
     return results
 
 
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _metadata_options_failures(spec: dict[str, Any], api_version: Any) -> list[str]:
+    """Describe insecure ``spec.metadataOptions``; unset fields keep Karpenter's CRD defaults."""
+    options = _as_dict(spec.get("metadataOptions"))
+    failures: list[str] = []
+
+    http_tokens = options.get("httpTokens")
+    if http_tokens is not None:
+        tokens = sanitize_name(http_tokens, fallback="invalid")
+        if tokens.lower() != "required":
+            failures.append(f"httpTokens={tokens} (IMDSv2 not required)")
+
+    hop_limit = options.get("httpPutResponseHopLimit")
+    if hop_limit is None:
+        # v1beta1 defaulted the hop limit to 2; v1 defaults to 1.
+        if isinstance(api_version, str) and api_version.endswith("/v1beta1"):
+            failures.append("httpPutResponseHopLimit is unset (v1beta1 default 2 exceeds 1)")
+    elif not _is_int(hop_limit):
+        failures.append("httpPutResponseHopLimit is not an integer")
+    elif hop_limit > 1:
+        failures.append(f"httpPutResponseHopLimit={hop_limit} (exceeds 1)")
+    return failures
+
+
+def _ebs_encryption_findings(spec: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Return (failures, warnings) for ``spec.blockDeviceMappings``.
+
+    Karpenter applies an AMI family's encrypted default mappings only when an
+    EC2NodeClass declares none, so only declared ``ebs`` volumes are assessed.
+    """
+    mappings = [_as_dict(mapping) for mapping in _as_list(spec.get("blockDeviceMappings"))]
+    volumes = [
+        (idx, mapping)
+        for idx, mapping in enumerate(mappings)
+        if isinstance(mapping.get("ebs"), dict)
+    ]
+
+    if not volumes:
+        family = spec.get("amiFamily")
+        if isinstance(family, str) and family.strip().lower() == "custom":
+            return [], [
+                "amiFamily Custom declares no blockDeviceMappings "
+                "(EBS encryption depends on the AMI)"
+            ]
+        return [], []
+
+    unencrypted = [
+        sanitize_name(mapping.get("deviceName"), fallback=f"device-{idx}")
+        for idx, mapping in volumes
+        if _as_dict(mapping["ebs"]).get("encrypted") is not True
+    ]
+    if unencrypted:
+        return [f"EBS volume(s) without ebs.encrypted: true: {', '.join(unencrypted)}"], []
+    return [], []
+
+
+def _expire_after(spec: dict[str, Any]) -> tuple[str | None, list[str]]:
+    """Return the declared ``expireAfter`` (None when unset) and any failures it raises.
+
+    v1beta1 NodePools kept ``expireAfter`` under ``spec.disruption``; v1 moved it to
+    ``spec.template.spec``.
+    """
+    template_spec = _as_dict(_as_dict(spec.get("template")).get("spec"))
+    disruption = _as_dict(spec.get("disruption"))
+
+    declared: str | None = None
+    failures: list[str] = []
+    for path, value in (
+        ("spec.template.spec.expireAfter", template_spec.get("expireAfter")),
+        ("spec.disruption.expireAfter", disruption.get("expireAfter")),
+    ):
+        if value is None:
+            continue
+        token = sanitize_name(value, fallback="")
+        if not isinstance(value, str):
+            failures.append(f"{path} is not a string")
+        elif not token:
+            failures.append(f"{path} is empty")
+        elif token.lower() == "never":
+            failures.append(f"{path}={token} (nodes never expire)")
+        elif declared is None:
+            declared = token
+    return declared, failures
+
+
+def _no_disruption_label(value: Any) -> str | None:
+    """Return the display form of a budget ``nodes`` value that allows no disruptions."""
+    if _is_int(value):
+        return str(value) if value == 0 else None
+    if not isinstance(value, str):
+        return None
+    label = sanitize_text(value, max_len=16)
+    count = label.removesuffix("%")
+    return label if count and not count.strip("0") else None
+
+
+def _zero_drift_budgets(spec: dict[str, Any]) -> list[str]:
+    """Return ``nodes`` values of always-active budgets that allow no ``Drifted`` disruptions.
+
+    Karpenter defaults to a single ``nodes: 10%`` budget, so NodePools that declare
+    none are not flagged. Budgets with a ``schedule`` only apply during their window.
+    """
+    disruption = _as_dict(spec.get("disruption"))
+    blocking: list[str] = []
+    for raw_budget in _as_list(disruption.get("budgets")):
+        budget = _as_dict(raw_budget)
+        if budget.get("schedule") or budget.get("duration"):
+            continue
+        reasons = _as_list(budget.get("reasons"))
+        if reasons and "drifted" not in {
+            sanitize_name(reason, fallback="").lower() for reason in reasons
+        }:
+            continue
+        label = _no_disruption_label(budget.get("nodes"))
+        if label is not None:
+            blocking.append(label)
+    return blocking
+
+
+def _karpenter_result(
+    resource_id: str,
+    failures: list[str],
+    warnings: list[str],
+    pass_detail: str,
+) -> Result:
+    findings = failures or warnings
+    return Result(
+        check_id="SEC-060",
+        severity="HIGH",
+        resource=resource_id,
+        status="FAIL" if failures else "WARN" if warnings else "PASS",
+        detail=f"{'; '.join(findings)}." if findings else f"{pass_detail}.",
+        category="security",
+    )
+
+
+def check_karpenter_node_config(
+    ec2_node_classes: list[dict[str, Any]] | None,
+    node_pools: list[dict[str, Any]] | None,
+) -> list[Result]:
+    """SEC-060: Flag Karpenter EC2NodeClass/NodePool specs with insecure node launch settings.
+
+    Unset fields are trusted to keep Karpenter's secure CRD defaults. No results are
+    returned when neither kind is present, so clusters without Karpenter are not scored.
+    """
+    results: list[Result] = []
+    for node_class in ec2_node_classes or []:
+        spec = _as_dict(node_class.get("spec"))
+        name = sanitize_name(
+            _as_dict(node_class.get("metadata")).get("name"), fallback="unknown-ec2nodeclass"
+        )
+        failures = _metadata_options_failures(spec, node_class.get("apiVersion"))
+        ebs_failures, warnings = _ebs_encryption_findings(spec)
+        results.append(
+            _karpenter_result(
+                format_resource_id("ec2nodeclass", name),
+                failures + ebs_failures,
+                warnings,
+                "IMDSv2 is required with hop limit <= 1 and declared EBS volumes are encrypted",
+            )
+        )
+
+    for node_pool in node_pools or []:
+        spec = _as_dict(node_pool.get("spec"))
+        name = sanitize_name(
+            _as_dict(node_pool.get("metadata")).get("name"), fallback="unknown-nodepool"
+        )
+        expire_after, failures = _expire_after(spec)
+        blocked = _zero_drift_budgets(spec)
+        if blocked:
+            failures.append(
+                "always-active disruption budget(s) allow no Drifted disruptions "
+                f"(nodes: {', '.join(blocked)})"
+            )
+        expiry = (
+            f"expireAfter is {expire_after}" if expire_after else "expireAfter defaults to 720h"
+        )
+        results.append(
+            _karpenter_result(
+                format_resource_id("nodepool", name),
+                failures,
+                [],
+                f"{expiry} and disruption budgets do not block Drifted disruptions",
+            )
+        )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +763,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_karpenter_node_config(snapshot.ec2_node_classes, snapshot.node_pools))
     return results

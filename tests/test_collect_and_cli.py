@@ -17,6 +17,7 @@ from eks_pulse.finops import run_finops_checks
 from eks_pulse.score import compute_score
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "small-cluster"
+KARPENTER_FIXTURE_DIR = Path(__file__).parent / "fixtures" / "karpenter-cluster"
 runner = CliRunner()
 
 _EMPTY_LIST = json.dumps({"apiVersion": "v1", "kind": "List", "items": []})
@@ -302,3 +303,114 @@ def test_end_to_end_html_contains_overall_score_and_all_fail_resources(tmp_path:
     assert "<link" not in html_text.lower()
     assert "http://" not in html_text.lower()
     assert "https://" not in html_text.lower()
+
+
+_SEC060_STATUSES = {
+    "ec2nodeclass/general": "PASS",
+    "ec2nodeclass/gpu-legacy": "FAIL",
+    "ec2nodeclass/batch-custom": "WARN",
+    "nodepool/general": "PASS",
+    "nodepool/gpu-legacy": "FAIL",
+    "nodepool/batch-custom": "PASS",
+}
+
+
+def test_cli_json_reports_sec060_on_karpenter_cluster() -> None:
+    res = runner.invoke(
+        app,
+        ["scan", "--input-dir", str(KARPENTER_FIXTURE_DIR), "--format", "json", "--min-score", "0"],
+    )
+    assert res.exit_code == 0
+    payload = json.loads(res.stdout)
+
+    sec060 = {r["resource"]: r for r in payload["results"] if r["check_id"] == "SEC-060"}
+    assert {resource: r["status"] for resource, r in sec060.items()} == _SEC060_STATUSES
+    assert {r["severity"] for r in sec060.values()} == {"HIGH"}
+    assert {r["category"] for r in sec060.values()} == {"security"}
+    assert sec060["ec2nodeclass/gpu-legacy"]["detail"] == (
+        "httpTokens=optional (IMDSv2 not required); "
+        "httpPutResponseHopLimit=2 (exceeds 1); "
+        "EBS volume(s) without ebs.encrypted: true: dev_xvda, dev_xvdb."
+    )
+    assert sec060["nodepool/gpu-legacy"]["detail"] == (
+        "spec.template.spec.expireAfter=Never (nodes never expire); "
+        "always-active disruption budget(s) allow no Drifted disruptions (nodes: 0)."
+    )
+
+    # Only SEC-060 fails or warns among the security checks: Security 73.5/81, FinOps 15/17.
+    assert payload["totals"] == {"total": 35, "passed": 31, "warned": 1, "failed": 3}
+    assert payload["overall_score"] == 90.3
+    assert payload["categories"]["security"] == {
+        "category": "security",
+        "score": 90.7,
+        "total": 28,
+        "passed": 25,
+        "warned": 1,
+        "failed": 2,
+        "earned_weight": 73.5,
+        "max_weight": 81.0,
+    }
+    assert payload["categories"]["finops"] == {
+        "category": "finops",
+        "score": 88.2,
+        "total": 7,
+        "passed": 6,
+        "warned": 0,
+        "failed": 1,
+        "earned_weight": 15.0,
+        "max_weight": 17.0,
+    }
+
+
+def test_cli_html_and_table_report_sec060_findings(tmp_path: Path) -> None:
+    report_path = tmp_path / "karpenter-scorecard.html"
+    html_res = runner.invoke(
+        app,
+        ["scan", "--input-dir", str(KARPENTER_FIXTURE_DIR), "--output", str(report_path)],
+    )
+    assert html_res.exit_code == 0
+    assert html_res.stdout.splitlines()[:2] == [
+        "Overall score: 90.3% (31 PASS, 1 WARN, 3 FAIL)",
+        "Security: 90.7% | FinOps: 88.2%",
+    ]
+    html_text = report_path.read_text(encoding="utf-8")
+    assert "SEC-060" in html_text
+    assert "Karpenter EC2NodeClass/NodePool launches nodes with insecure settings" in html_text
+    for resource in ("ec2nodeclass/gpu-legacy", "nodepool/gpu-legacy", "ec2nodeclass/batch-custom"):
+        assert resource in html_text
+    assert "ec2nodeclass/general</td>" not in html_text  # PASS results are not findings
+    assert 'status-warn">WARN</span></td>' in html_text
+
+    table_res = runner.invoke(
+        app,
+        [
+            "scan",
+            "--input-dir",
+            str(KARPENTER_FIXTURE_DIR),
+            "--format",
+            "table",
+            "--min-score",
+            "0",
+        ],
+    )
+    assert table_res.exit_code == 0
+    assert table_res.stdout.count("SEC-060") == 3  # two FAIL rows and one WARN row
+    assert "dev_xvda, dev_xvdb." in table_res.stdout  # detail is not truncated
+    for resource in ("ec2nodeclass/gpu-legacy", "nodepool/gpu-legacy", "ec2nodeclass/batch-custom"):
+        assert f"│ {resource} " in table_res.stdout  # full resource name in its cell
+
+
+def test_cli_leaves_cluster_without_karpenter_unscored_by_sec060() -> None:
+    res = runner.invoke(
+        app,
+        ["scan", "--input-dir", str(FIXTURE_DIR), "--format", "json", "--min-score", "0"],
+    )
+    assert res.exit_code == 0
+    payload = json.loads(res.stdout)
+
+    assert "SEC-060" not in res.stdout
+    # Documented README output for tests/fixtures/small-cluster is unchanged.
+    assert payload["totals"] == {"total": 21, "passed": 10, "warned": 0, "failed": 11}
+    assert payload["overall_score"] == 48.3
+    assert payload["categories"]["security"]["score"] == 50.0
+    assert payload["categories"]["finops"]["score"] == 41.7
