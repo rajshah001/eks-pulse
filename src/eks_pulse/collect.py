@@ -26,29 +26,33 @@ LIVE_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 EC2_FILENAME = "ec2_instances.json"
+POD_IDENTITY_FILENAME = "podidentityassociations.json"
+IAM_ROLES_FILENAME = "iam_roles.json"
 
 _VALID_CONTEXT_RE = re.compile(r"^[A-Za-z0-9._:/@-]+$")
 
 
 @dataclass(frozen=True)
 class ClusterSnapshot:
-    """Parsed Kubernetes manifests and optional EC2 instance inventory."""
+    """Parsed Kubernetes manifests and optional AWS (EC2, IAM, EKS Pod Identity) exports."""
 
     pods: list[dict[str, Any]]
     nodes: list[dict[str, Any]]
     namespaces: list[dict[str, Any]]
     cluster_role_bindings: list[dict[str, Any]]
     ec2_instances: list[dict[str, Any]] | None = None
+    pod_identity_associations: list[dict[str, Any]] | None = None
+    iam_roles: list[dict[str, Any]] | None = None
 
 
-def _parse_k8s_list(data: Any, source: Path) -> list[dict[str, Any]]:
-    """Extract Kubernetes resource items from a List object or JSON array."""
+def _parse_item_list(data: Any, source: Path, list_key: str) -> list[dict[str, Any]]:
+    """Extract resource dicts from an object holding ``list_key`` or from a JSON array."""
     if isinstance(data, dict):
-        items = data.get("items")
+        items = data.get(list_key)
         if items is None:
-            raise ValueError(f"{source}: expected a JSON list or object with an 'items' key")
+            raise ValueError(f"{source}: expected a JSON list or object with an '{list_key}' key")
         if not isinstance(items, list):
-            raise ValueError(f"{source}: 'items' must be a JSON array")
+            raise ValueError(f"{source}: '{list_key}' must be a JSON array")
     elif isinstance(data, list):
         items = data
     else:
@@ -110,8 +114,18 @@ def _load_json_file(file_path: Path) -> Any:
         raise ValueError(f"Invalid JSON in {file_path}: {exc}") from exc
 
 
+def _load_optional_aws_list(
+    directory: Path, filename: str, list_key: str
+) -> list[dict[str, Any]] | None:
+    """Load an optional AWS CLI export, returning None when the file is absent."""
+    file_path = directory / filename
+    if not file_path.is_file():
+        return None
+    return _parse_item_list(_load_json_file(file_path), file_path, list_key)
+
+
 def collect_dir(path: str | Path) -> ClusterSnapshot:
-    """Load saved Kubernetes manifests (and optional EC2 JSON) from a directory."""
+    """Load saved Kubernetes manifests (and optional AWS JSON exports) from a directory."""
     directory = Path(path)
     if not directory.exists():
         raise FileNotFoundError(f"Input directory does not exist: {directory}")
@@ -124,7 +138,7 @@ def collect_dir(path: str | Path) -> ClusterSnapshot:
         if not file_path.is_file():
             raise FileNotFoundError(f"Missing required manifest file: {file_path}")
         data = _load_json_file(file_path)
-        manifests[filename] = _parse_k8s_list(data, file_path)
+        manifests[filename] = _parse_item_list(data, file_path, "items")
 
     ec2_path = directory / EC2_FILENAME
     ec2_instances: list[dict[str, Any]] | None = None
@@ -138,6 +152,10 @@ def collect_dir(path: str | Path) -> ClusterSnapshot:
         namespaces=manifests["namespaces.json"],
         cluster_role_bindings=manifests["clusterrolebindings.json"],
         ec2_instances=ec2_instances,
+        pod_identity_associations=_load_optional_aws_list(
+            directory, POD_IDENTITY_FILENAME, "associations"
+        ),
+        iam_roles=_load_optional_aws_list(directory, IAM_ROLES_FILENAME, "Roles"),
     )
 
 

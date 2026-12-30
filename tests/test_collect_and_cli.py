@@ -28,6 +28,8 @@ def test_collect_dir_loads_small_cluster_fixture() -> None:
     assert len(snapshot.cluster_role_bindings) == 2
     assert snapshot.ec2_instances is not None
     assert len(snapshot.ec2_instances) == 2
+    assert snapshot.pod_identity_associations is None
+    assert snapshot.iam_roles is None
 
 
 def test_collect_dir_errors_on_missing_dir_or_missing_manifest(tmp_path: Path) -> None:
@@ -46,6 +48,58 @@ def test_collect_dir_allows_missing_optional_ec2_file(tmp_path: Path) -> None:
     snapshot = collect_dir(tmp_path)
     assert snapshot.ec2_instances is None
     assert snapshot.pods == []
+
+
+def _write_required_manifests(directory: Path) -> None:
+    empty_list = json.dumps({"apiVersion": "v1", "kind": "List", "items": []})
+    for filename, _ in LIVE_COMMANDS:
+        (directory / filename).write_text(empty_list, encoding="utf-8")
+
+
+def test_collect_dir_loads_optional_pod_identity_and_iam_exports(tmp_path: Path) -> None:
+    _write_required_manifests(tmp_path)
+    associations = [
+        {
+            "namespace": "payments",
+            "serviceAccount": "api-server-sa",
+            "iamRole": "arn:aws:iam::111122223333:role/payments-api-prod",
+        }
+    ]
+    roles = [
+        {
+            "RoleName": "payments-api-prod",
+            "Arn": "arn:aws:iam::111122223333:role/payments-api-prod",
+        }
+    ]
+    (tmp_path / "podidentityassociations.json").write_text(
+        json.dumps({"associations": associations}), encoding="utf-8"
+    )
+    (tmp_path / "iam_roles.json").write_text(json.dumps({"Roles": roles}), encoding="utf-8")
+
+    snapshot = collect_dir(tmp_path)
+    assert snapshot.pod_identity_associations == associations
+    assert snapshot.iam_roles == roles
+
+
+def test_collect_dir_accepts_bare_arrays_and_rejects_malformed_aws_exports(
+    tmp_path: Path,
+) -> None:
+    _write_required_manifests(tmp_path)
+    (tmp_path / "podidentityassociations.json").write_text("[]", encoding="utf-8")
+    assert collect_dir(tmp_path).pod_identity_associations == []
+
+    roles_file = tmp_path / "iam_roles.json"
+    roles_file.write_text('{"Roles": {}}', encoding="utf-8")
+    with pytest.raises(ValueError, match="'Roles' must be a JSON array"):
+        collect_dir(tmp_path)
+
+    roles_file.write_text('{"Roles": ["not-an-object"]}', encoding="utf-8")
+    with pytest.raises(ValueError, match="must be a JSON object"):
+        collect_dir(tmp_path)
+
+    roles_file.write_text('{"Policies": []}', encoding="utf-8")
+    with pytest.raises(ValueError, match="'Roles' key"):
+        collect_dir(tmp_path)
 
 
 def test_collect_live_runs_readonly_kubectl_commands_without_shell(tmp_path: Path) -> None:
