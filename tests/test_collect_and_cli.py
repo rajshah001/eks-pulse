@@ -12,12 +12,22 @@ from typer.testing import CliRunner
 
 from eks_pulse.checks import run_security_checks
 from eks_pulse.cli import app
-from eks_pulse.collect import LIVE_COMMANDS, collect_dir, collect_live
+from eks_pulse.collect import LIVE_COMMANDS, OPTIONAL_LIVE_COMMANDS, collect_dir, collect_live
 from eks_pulse.finops import run_finops_checks
 from eks_pulse.score import compute_score
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "small-cluster"
 runner = CliRunner()
+
+_EMPTY_LIST = json.dumps({"apiVersion": "v1", "kind": "List", "items": []})
+
+
+def _completed(stdout: str) -> MagicMock:
+    fake = MagicMock(spec=subprocess.CompletedProcess)
+    fake.stdout = stdout
+    fake.stderr = ""
+    fake.returncode = 0
+    return fake
 
 
 def test_collect_dir_loads_small_cluster_fixture() -> None:
@@ -45,7 +55,30 @@ def test_collect_dir_allows_missing_optional_ec2_file(tmp_path: Path) -> None:
 
     snapshot = collect_dir(tmp_path)
     assert snapshot.ec2_instances is None
+    assert snapshot.ec2_node_classes is None
+    assert snapshot.node_pools is None
     assert snapshot.pods == []
+
+
+def test_collect_dir_loads_optional_karpenter_manifests(tmp_path: Path) -> None:
+    for filename, _ in LIVE_COMMANDS:
+        (tmp_path / filename).write_text(_EMPTY_LIST, encoding="utf-8")
+    (tmp_path / "ec2nodeclasses.json").write_text(
+        '{"kind": "List", "items": [{"metadata": {"name": "general"}}]}', encoding="utf-8"
+    )
+
+    only_node_classes = collect_dir(tmp_path)
+    assert [item["metadata"]["name"] for item in only_node_classes.ec2_node_classes] == ["general"]
+    assert only_node_classes.node_pools is None
+
+    (tmp_path / "nodepools.json").write_text(_EMPTY_LIST, encoding="utf-8")
+    both = collect_dir(tmp_path)
+    assert len(both.ec2_node_classes) == 1
+    assert both.node_pools == []
+
+    (tmp_path / "nodepools.json").write_text('{"kind": "List", "items": [null]}', encoding="utf-8")
+    with pytest.raises(ValueError, match="item at index 0"):
+        collect_dir(tmp_path)
 
 
 def test_collect_live_runs_readonly_kubectl_commands_without_shell(tmp_path: Path) -> None:
@@ -59,10 +92,10 @@ def test_collect_live_runs_readonly_kubectl_commands_without_shell(tmp_path: Pat
         snapshot = collect_live(tmp_path, context="staging-eks")
 
     assert snapshot.pods == []
-    assert mock_run.call_count == len(LIVE_COMMANDS)
+    assert mock_run.call_count == len(LIVE_COMMANDS) + len(OPTIONAL_LIVE_COMMANDS)
 
     for call_args, (filename, expected_base) in zip(
-        mock_run.call_args_list, LIVE_COMMANDS, strict=True
+        mock_run.call_args_list, (*LIVE_COMMANDS, *OPTIONAL_LIVE_COMMANDS), strict=True
     ):
         argv = call_args.args[0]
         kwargs = call_args.kwargs
@@ -73,6 +106,78 @@ def test_collect_live_runs_readonly_kubectl_commands_without_shell(tmp_path: Pat
         assert kwargs.get("shell") is False
         assert kwargs.get("check") is True
         assert (tmp_path / filename).is_file()
+
+
+def test_optional_live_commands_match_the_documented_karpenter_commands() -> None:
+    assert OPTIONAL_LIVE_COMMANDS == (
+        ("ec2nodeclasses.json", ("kubectl", "get", "ec2nodeclasses", "-o", "json")),
+        ("nodepools.json", ("kubectl", "get", "nodepools", "-o", "json")),
+    )
+
+
+@pytest.mark.parametrize("failing", ["ec2nodeclasses", "nodepools", "both"])
+def test_collect_live_skips_karpenter_manifests_when_crds_are_absent(
+    tmp_path: Path, failing: str
+) -> None:
+    missing = {"ec2nodeclasses", "nodepools"} if failing == "both" else {failing}
+    for filename in ("ec2nodeclasses.json", "nodepools.json"):
+        # Stale manifests from an earlier scan of a cluster that had Karpenter installed
+        (tmp_path / filename).write_text("{not json", encoding="utf-8")
+
+    def fake_run(argv: list[str], **_kwargs: object) -> MagicMock:
+        if argv[2] in missing:
+            # Verbatim kubectl output when the cluster does not serve the resource type.
+            stderr = f'error: the server doesn\'t have a resource type "{argv[2]}"'
+            raise subprocess.CalledProcessError(1, argv, stderr=stderr)
+        return _completed(_EMPTY_LIST)
+
+    with patch("eks_pulse.collect.subprocess.run", side_effect=fake_run) as mock_run:
+        snapshot = collect_live(tmp_path)
+
+    assert mock_run.call_count == len(LIVE_COMMANDS) + len(OPTIONAL_LIVE_COMMANDS)
+    node_classes_collected = "ec2nodeclasses" not in missing
+    assert (tmp_path / "ec2nodeclasses.json").is_file() is node_classes_collected
+    assert snapshot.ec2_node_classes == ([] if node_classes_collected else None)
+    node_pools_collected = "nodepools" not in missing
+    assert (tmp_path / "nodepools.json").is_file() is node_pools_collected
+    assert snapshot.node_pools == ([] if node_pools_collected else None)
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "Error from server (Forbidden): nodepools.karpenter.sh is forbidden: "
+        'User "auditor" cannot list resource "nodepools" in API group '
+        '"karpenter.sh" at the cluster scope',
+        "error: You must be logged in to the server (Unauthorized)",
+    ],
+)
+def test_collect_live_fails_on_karpenter_errors_other_than_missing_crds(
+    tmp_path: Path, stderr: str
+) -> None:
+    def fake_run(argv: list[str], **_kwargs: object) -> MagicMock:
+        if argv[2] == "nodepools":
+            raise subprocess.CalledProcessError(1, argv, stderr=stderr)
+        return _completed(_EMPTY_LIST)
+
+    with (
+        patch("eks_pulse.collect.subprocess.run", side_effect=fake_run),
+        pytest.raises(RuntimeError, match="kubectl get nodepools"),
+    ):
+        collect_live(tmp_path)
+
+
+def test_collect_live_fails_when_karpenter_collection_times_out(tmp_path: Path) -> None:
+    def fake_run(argv: list[str], **_kwargs: object) -> MagicMock:
+        if argv[2] == "ec2nodeclasses":
+            raise subprocess.TimeoutExpired(argv, 60)
+        return _completed(_EMPTY_LIST)
+
+    with (
+        patch("eks_pulse.collect.subprocess.run", side_effect=fake_run),
+        pytest.raises(RuntimeError, match="timed out after 60s"),
+    ):
+        collect_live(tmp_path)
 
 
 def test_collect_live_rejects_flag_like_context(tmp_path: Path) -> None:
