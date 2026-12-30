@@ -1,8 +1,9 @@
-"""Read-only Kubernetes manifest and EC2 inventory collectors.
+"""Read-only Kubernetes manifest and AWS inventory collectors.
 
 This module is the sole code path in eks-pulse that may contact a live cluster.
 ``collect_live`` runs only read-only ``kubectl get ... -o json`` commands via
-``subprocess.run`` with an explicit argument list and ``shell=False``.
+``subprocess.run`` with an explicit argument list and ``shell=False``. AWS
+exports (EC2, IAM, EKS Pod Identity) are only ever read from disk.
 """
 
 from __future__ import annotations

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -22,6 +23,16 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _SYSTEM_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease"})
 _ENFORCE_LABEL = "pod-security.kubernetes.io/enforce"
 _VALID_SAFE_PSA_LEVELS = frozenset({"baseline", "restricted"})
+_PRIVILEGED_ROLE_NAMES = frozenset({"cluster-admin", "system:masters"})
+_POD_IDENTITY_SERVICE = "pods.eks.amazonaws.com"
+_POD_IDENTITY_SOURCE_KEYS = {
+    "aws:sourceaccount": "aws:SourceAccount",
+    "aws:sourcearn": "aws:SourceArn",
+}
+_POD_IDENTITY_SOURCE_OPERATORS = frozenset(
+    {"StringEquals", "StringEqualsIgnoreCase", "StringLike", "ArnEquals", "ArnLike"}
+)
+_POLICY_WILDCARDS = frozenset("*?")
 
 
 @dataclass(frozen=True)
@@ -56,6 +67,12 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "security",
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
+    ),
+    "SEC-059": (
+        "security",
+        "HIGH",
+        "EKS Pod Identity association has an unscoped IAM role trust or a "
+        "shared or cluster-admin ServiceAccount",
     ),
     "FIN-001": (
         "finops",
@@ -502,7 +519,7 @@ def check_cluster_admin_bindings(
         subjects = [s for s in _as_list(binding.get("subjects")) if isinstance(s, dict)]
 
         non_system = [s for s in subjects if not _is_system_subject(s)]
-        is_privileged_role = role_name in {"cluster-admin", "system:masters"}
+        is_privileged_role = role_name in _PRIVILEGED_ROLE_NAMES
         is_builtin_system_binding = isinstance(raw_name, str) and (
             raw_name == "cluster-admin" or raw_name.startswith("system:")
         )
@@ -556,6 +573,236 @@ def check_cluster_admin_bindings(
     return results
 
 
+def _as_str_list(value: Any) -> list[str]:
+    """Return the string members of an IAM policy element that may be a string or a list."""
+    if isinstance(value, str):
+        return [value]
+    return [item for item in _as_list(value) if isinstance(item, str)]
+
+
+def _as_statements(value: Any) -> list[dict[str, Any]]:
+    """Return IAM policy statements from a single statement object or a list."""
+    if isinstance(value, dict):
+        return [value]
+    return [item for item in _as_list(value) if isinstance(item, dict)]
+
+
+def _lower_keys(value: Any) -> dict[str, Any]:
+    """Return a dict with lower-cased keys so element name casing cannot hide a statement."""
+    return {str(key).lower(): item for key, item in _as_dict(value).items()}
+
+
+def _condition_pins_source(operator: str, key: str, values: list[str]) -> bool:
+    """Return True when one aws:SourceAccount/aws:SourceArn condition block pins the caller.
+
+    IAM ORs the values within a block, so every value must pin an account. For
+    ``aws:SourceArn`` the account is the fifth ARN segment, so a pattern such as
+    ``arn:aws:eks:*:*:podidentityassociation/*/*`` matches any account.
+    """
+    if operator not in _POD_IDENTITY_SOURCE_OPERATORS or not values:
+        return False
+    if key == "aws:sourceaccount":
+        return all(not _POLICY_WILDCARDS.intersection(value) for value in values)
+    return all(
+        len(parts) == 6 and bool(parts[4]) and not _POLICY_WILDCARDS.intersection(parts[4])
+        for parts in (value.split(":", 5) for value in values)
+    )
+
+
+def _scoped_source_keys(condition: Any) -> set[str]:
+    """Collect the aws:SourceAccount/aws:SourceArn keys that restrict a trust statement."""
+    keys: set[str] = set()
+    for operator, block in _as_dict(condition).items():
+        for key, raw in _lower_keys(block).items():
+            if key in _POD_IDENTITY_SOURCE_KEYS and _condition_pins_source(
+                operator, key, _as_str_list(raw)
+            ):
+                keys.add(_POD_IDENTITY_SOURCE_KEYS[key])
+    return keys
+
+
+def _assess_pod_identity_trust(document: dict[str, Any]) -> tuple[list[str], str]:
+    """Judge a role trust policy for pods.eks.amazonaws.com; return (failures, PASS detail)."""
+    failures: list[str] = []
+    scoped_keys: set[str] = set()
+    trusts_pod_identity = False
+
+    for raw_statement in _as_statements(_lower_keys(document).get("statement")):
+        statement = _lower_keys(raw_statement)
+        actions = _as_str_list(statement.get("action"))
+        # With no Action element only NotAction can grant, and it excludes just the listed actions.
+        grants_assume_role = (
+            any(fnmatch.fnmatchcase("sts:assumerole", action.lower()) for action in actions)
+            if actions
+            else "notaction" in statement
+        )
+        if str(statement.get("effect")).lower() != "allow" or not grants_assume_role:
+            continue
+
+        principal = statement.get("principal")
+        principal_dict = _lower_keys(principal)
+        services = {service.lower() for service in _as_str_list(principal_dict.get("service"))}
+        if principal == "*" or "*" in services or "*" in _as_str_list(principal_dict.get("aws")):
+            failures.append("trusts a wildcard principal ('*')")
+
+        if _POD_IDENTITY_SERVICE not in services and "*" not in services:
+            continue
+        trusts_pod_identity = True
+        keys = _scoped_source_keys(statement.get("condition"))
+        if keys:
+            scoped_keys |= keys
+        else:
+            failures.append(
+                "allows pods.eks.amazonaws.com to assume it without a restrictive "
+                "aws:SourceAccount or aws:SourceArn condition"
+            )
+
+    if trusts_pod_identity:
+        summary = f"scopes pods.eks.amazonaws.com trust with {', '.join(sorted(scoped_keys))}."
+    else:
+        summary = "does not allow pods.eks.amazonaws.com to assume it."
+    return failures, summary
+
+
+def _cluster_admin_binding_for(
+    cluster_role_bindings: list[dict[str, Any]], namespace: Any, service_account: Any
+) -> tuple[str, str] | None:
+    """Return (privileged role, binding name) when a binding grants it to a ServiceAccount."""
+    for binding in cluster_role_bindings:
+        role_name = _as_dict(binding.get("roleRef")).get("name")
+        if not isinstance(role_name, str) or role_name not in _PRIVILEGED_ROLE_NAMES:
+            continue
+        for subject in _as_list(binding.get("subjects")):
+            if not isinstance(subject, dict):
+                continue
+            is_service_account = (
+                subject.get("kind") == "ServiceAccount"
+                and subject.get("name") == service_account
+                and subject.get("namespace") == namespace
+            )
+            is_service_account_group = subject.get("kind") == "Group" and subject.get("name") in (
+                "system:serviceaccounts",
+                f"system:serviceaccounts:{namespace}",
+            )
+            if is_service_account or is_service_account_group:
+                binding_name = _as_dict(binding.get("metadata")).get("name")
+                return (
+                    sanitize_name(role_name),
+                    sanitize_name(binding_name, fallback="unknown-binding"),
+                )
+    return None
+
+
+def _role_identity(arn: Any) -> tuple[str, str] | None:
+    """Return (account ID, role name) for an IAM role ARN, or None if it is not one.
+
+    A path does not distinguish roles, and an association may name a role by an
+    ARN that omits the path, so the ARN is not compared as a whole string.
+    """
+    parts = arn.split(":", 5) if isinstance(arn, str) else []
+    if len(parts) != 6 or not parts[5].startswith("role/"):
+        return None
+    return parts[4], parts[5].rsplit("/", 1)[-1]
+
+
+def check_pod_identity(
+    pod_identity_associations: list[dict[str, Any]] | None,
+    iam_roles: list[dict[str, Any]] | None,
+    cluster_role_bindings: list[dict[str, Any]],
+) -> list[Result]:
+    """SEC-059: Flag Pod Identity associations with unscoped IAM trust or broad ServiceAccounts."""
+    if pod_identity_associations is None:
+        return []
+    if not pod_identity_associations:
+        return [
+            Result(
+                check_id="SEC-059",
+                severity="HIGH",
+                resource="cluster/pod-identity",
+                status="PASS",
+                detail="No EKS Pod Identity associations are configured.",
+                category="security",
+            )
+        ]
+
+    roles_by_identity = {
+        identity: role
+        for role in iam_roles or []
+        if (identity := _role_identity(role.get("Arn"))) is not None
+    }
+    results: list[Result] = []
+    for association in pod_identity_associations:
+        namespace = association.get("namespace")
+        service_account = association.get("serviceAccount")
+        safe_namespace = sanitize_name(namespace, fallback="unknown-namespace")
+        safe_sa = sanitize_name(service_account, fallback="unknown-service-account")
+        failures: list[str] = []
+        warnings: list[str] = []
+
+        if service_account == "default":
+            in_system_namespace = isinstance(namespace, str) and namespace in _SYSTEM_NAMESPACES
+            location = (
+                f"system namespace '{safe_namespace}'"
+                if in_system_namespace
+                else f"namespace '{safe_namespace}'"
+            )
+            shared_default = f"Association uses the shared 'default' ServiceAccount in {location}."
+            (failures if in_system_namespace else warnings).append(shared_default)
+
+        privileged = _cluster_admin_binding_for(cluster_role_bindings, namespace, service_account)
+        if privileged is not None:
+            failures.append(
+                f"ServiceAccount '{safe_sa}' is bound to '{privileged[0]}' "
+                f"through ClusterRoleBinding '{privileged[1]}'."
+            )
+
+        role_arn = association.get("iamRole")
+        role = roles_by_identity.get(_role_identity(role_arn))
+        if role is None:
+            if isinstance(role_arn, str) and role_arn:
+                label = sanitize_text(role_arn, max_len=120)
+                warnings.append(
+                    f"IAM role '{label}' is missing from iam_roles.json; "
+                    "trust policy not evaluated."
+                )
+            else:
+                warnings.append("Association has no iamRole; trust policy not evaluated.")
+        else:
+            role_label = sanitize_name(role.get("RoleName"), fallback="unknown-role")
+            document = role.get("AssumeRolePolicyDocument")
+            if not isinstance(document, dict):
+                warnings.append(
+                    f"IAM role '{role_label}' has no parseable AssumeRolePolicyDocument; "
+                    "trust policy not evaluated."
+                )
+            else:
+                trust_failures, summary = _assess_pod_identity_trust(document)
+                failures.extend(f"IAM role '{role_label}' {reason}." for reason in trust_failures)
+                pass_detail = f"IAM role '{role_label}' {summary}"
+
+        status: Status
+        if failures:
+            status = "FAIL"
+            detail = " ".join([*failures, *warnings])
+        elif warnings:
+            status = "WARN"
+            detail = " ".join(warnings)
+        else:
+            status = "PASS"
+            detail = pass_detail
+        results.append(
+            Result(
+                check_id="SEC-059",
+                severity="HIGH",
+                resource=format_resource_id("podidentity", safe_namespace, safe_sa),
+                status=status,
+                detail=detail,
+                category="security",
+            )
+        )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +814,9 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(
+        check_pod_identity(
+            snapshot.pod_identity_associations, snapshot.iam_roles, snapshot.cluster_role_bindings
+        )
+    )
     return results
