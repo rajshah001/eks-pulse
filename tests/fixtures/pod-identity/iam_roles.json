@@ -1,0 +1,176 @@
+{
+  "Roles": [
+    {
+      "Path": "/",
+      "RoleName": "payments-api-prod",
+      "RoleId": "AROAXXXXXXXXXXXXXXXX1",
+      "Arn": "arn:aws:iam::111122223333:role/payments-api-prod",
+      "CreateDate": "2026-11-03T10:15:00+00:00",
+      "AssumeRolePolicyDocument": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Sid": "AllowEksPodIdentityToAssumeRole",
+            "Effect": "Allow",
+            "Principal": {
+              "Service": "pods.eks.amazonaws.com"
+            },
+            "Action": [
+              "sts:AssumeRole",
+              "sts:TagSession"
+            ],
+            "Condition": {
+              "StringEquals": {
+                "aws:SourceAccount": "111122223333",
+                "aws:SourceArn": "arn:aws:eks:us-east-1:111122223333:podidentityassociation/prod-cluster/a-9f2c41d7b3e8a5c6d0"
+              }
+            }
+          }
+        ]
+      },
+      "Description": "Payments API - read-only access to the transactions table",
+      "MaxSessionDuration": 3600,
+      "Tags": [
+        {
+          "Key": "team",
+          "Value": "payments"
+        }
+      ]
+    },
+    {
+      "Path": "/",
+      "RoleName": "deploy-bot",
+      "RoleId": "AROAXXXXXXXXXXXXXXXX2",
+      "Arn": "arn:aws:iam::111122223333:role/deploy-bot",
+      "CreateDate": "2026-10-21T08:40:00+00:00",
+      "AssumeRolePolicyDocument": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Effect": "Allow",
+            "Principal": {
+              "Service": "pods.eks.amazonaws.com"
+            },
+            "Action": [
+              "sts:AssumeRole",
+              "sts:TagSession"
+            ],
+            "Condition": {
+              "StringEquals": {
+                "aws:SourceAccount": "111122223333"
+              },
+              "ArnLike": {
+                "aws:SourceArn": "arn:aws:eks:*:111122223333:podidentityassociation/*/*"
+              }
+            }
+          }
+        ]
+      },
+      "Description": "Pushes images and updates Helm releases",
+      "MaxSessionDuration": 3600,
+      "Tags": []
+    },
+    {
+      "Path": "/",
+      "RoleName": "legacy-s3-access",
+      "RoleId": "AROAXXXXXXXXXXXXXXXX3",
+      "Arn": "arn:aws:iam::111122223333:role/legacy-s3-access",
+      "CreateDate": "2025-02-12T16:05:00+00:00",
+      "AssumeRolePolicyDocument": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Effect": "Allow",
+            "Principal": {
+              "Service": "pods.eks.amazonaws.com"
+            },
+            "Action": [
+              "sts:AssumeRole",
+              "sts:TagSession"
+            ]
+          }
+        ]
+      },
+      "Description": "",
+      "MaxSessionDuration": 3600,
+      "Tags": []
+    },
+    {
+      "Path": "/service-role/",
+      "RoleName": "addon-cni-helper",
+      "RoleId": "AROAXXXXXXXXXXXXXXXX4",
+      "Arn": "arn:aws:iam::111122223333:role/service-role/addon-cni-helper",
+      "CreateDate": "2025-06-30T11:20:00+00:00",
+      "AssumeRolePolicyDocument": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Effect": "Allow",
+            "Principal": {
+              "Service": "pods.eks.amazonaws.com"
+            },
+            "Action": "sts:AssumeRole",
+            "Condition": {
+              "ArnLike": {
+                "aws:SourceArn": "arn:aws:eks:*:*:podidentityassociation/*/*"
+              }
+            }
+          }
+        ]
+      },
+      "Description": "Cross-account networking helper",
+      "MaxSessionDuration": 3600,
+      "Tags": []
+    },
+    {
+      "Path": "/",
+      "RoleName": "cluster-ops-admin",
+      "RoleId": "AROAXXXXXXXXXXXXXXXX5",
+      "Arn": "arn:aws:iam::111122223333:role/cluster-ops-admin",
+      "CreateDate": "2026-01-14T13:00:00+00:00",
+      "AssumeRolePolicyDocument": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Effect": "Allow",
+            "Principal": {
+              "AWS": "*"
+            },
+            "Action": "sts:AssumeRole",
+            "Condition": {
+              "StringEquals": {
+                "aws:SourceAccount": "111122223333"
+              }
+            }
+          }
+        ]
+      },
+      "Description": "Cluster operations break-glass role",
+      "MaxSessionDuration": 7200,
+      "Tags": []
+    },
+    {
+      "Path": "/",
+      "RoleName": "ec2-worker",
+      "RoleId": "AROAXXXXXXXXXXXXXXXX6",
+      "Arn": "arn:aws:iam::111122223333:role/ec2-worker",
+      "CreateDate": "2025-03-19T07:25:00+00:00",
+      "AssumeRolePolicyDocument": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Effect": "Allow",
+            "Principal": {
+              "Service": "ec2.amazonaws.com"
+            },
+            "Action": "sts:AssumeRole"
+          }
+        ]
+      },
+      "Description": "Instance profile for CI runners",
+      "MaxSessionDuration": 3600,
+      "Tags": []
+    }
+  ],
+  "IsTruncated": false
+}

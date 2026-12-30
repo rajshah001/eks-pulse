@@ -17,6 +17,7 @@ from eks_pulse.finops import run_finops_checks
 from eks_pulse.score import compute_score
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "small-cluster"
+POD_IDENTITY_FIXTURE_DIR = Path(__file__).parent / "fixtures" / "pod-identity"
 runner = CliRunner()
 
 
@@ -251,3 +252,49 @@ def test_end_to_end_html_contains_overall_score_and_all_fail_resources(tmp_path:
     assert "<link" not in html_text.lower()
     assert "http://" not in html_text.lower()
     assert "https://" not in html_text.lower()
+
+
+def test_sec059_end_to_end_on_pod_identity_fixture(tmp_path: Path) -> None:
+    snapshot = collect_dir(POD_IDENTITY_FIXTURE_DIR)
+    assert len(snapshot.pod_identity_associations) == 6
+    assert len(snapshot.iam_roles) == 6
+
+    sec059 = {r.resource: r for r in run_security_checks(snapshot) if r.check_id == "SEC-059"}
+    assert {resource: r.status for resource, r in sec059.items()} == {
+        "podidentity/payments/api-server-sa": "PASS",
+        "podidentity/platform/deploy-bot-sa": "PASS",
+        "podidentity/legacy/default": "FAIL",
+        "podidentity/kube-system/default": "FAIL",
+        "podidentity/platform/cluster-ops-sa": "FAIL",
+        "podidentity/reporting/report-generator-sa": "WARN",
+    }
+
+    # This association names its role by an ARN that omits the role's path.
+    system_default = sec059["podidentity/kube-system/default"].detail
+    assert "system namespace 'kube-system'" in system_default
+    assert "IAM role 'addon-cni-helper' allows pods.eks.amazonaws.com" in system_default
+
+    report_path = tmp_path / "scorecard.html"
+    res = runner.invoke(
+        app,
+        [
+            "scan",
+            "--input-dir",
+            str(POD_IDENTITY_FIXTURE_DIR),
+            "--output",
+            str(report_path),
+            "--min-score",
+            "0",
+        ],
+    )
+    assert res.exit_code == 0
+    html_text = report_path.read_text(encoding="utf-8")
+    assert "SEC-059" in html_text
+    for resource in ("podidentity/legacy/default", "podidentity/kube-system/default"):
+        assert resource in html_text
+    assert "ec2-worker" not in html_text
+
+
+def test_sec059_is_skipped_when_pod_identity_exports_are_absent() -> None:
+    snapshot = collect_dir(FIXTURE_DIR)
+    assert not [r for r in run_security_checks(snapshot) if r.check_id == "SEC-059"]
