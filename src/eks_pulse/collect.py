@@ -27,7 +27,16 @@ LIVE_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 EC2_FILENAME = "ec2_instances.json"
 
+# Read-only kubectl commands for optional manifests. collect_live() treats "server doesn't
+# have a resource type" as "not installed" (e.g. no Karpenter CRDs) instead of failing.
+OPTIONAL_LIVE_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("ec2nodeclasses.json", ("kubectl", "get", "ec2nodeclasses", "-o", "json")),
+    ("nodepools.json", ("kubectl", "get", "nodepools", "-o", "json")),
+)
+_OPTIONAL_MANIFESTS = frozenset(filename for filename, _ in OPTIONAL_LIVE_COMMANDS)
+
 _VALID_CONTEXT_RE = re.compile(r"^[A-Za-z0-9._:/@-]+$")
+_MISSING_RESOURCE_TYPE_RE = re.compile(r"doesn't have a resource type", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -39,6 +48,8 @@ class ClusterSnapshot:
     namespaces: list[dict[str, Any]]
     cluster_role_bindings: list[dict[str, Any]]
     ec2_instances: list[dict[str, Any]] | None = None
+    ec2_node_classes: list[dict[str, Any]] | None = None
+    node_pools: list[dict[str, Any]] | None = None
 
 
 def _parse_k8s_list(data: Any, source: Path) -> list[dict[str, Any]]:
@@ -126,6 +137,11 @@ def collect_dir(path: str | Path) -> ClusterSnapshot:
         data = _load_json_file(file_path)
         manifests[filename] = _parse_k8s_list(data, file_path)
 
+    for filename, _ in OPTIONAL_LIVE_COMMANDS:
+        file_path = directory / filename
+        if file_path.is_file():
+            manifests[filename] = _parse_k8s_list(_load_json_file(file_path), file_path)
+
     ec2_path = directory / EC2_FILENAME
     ec2_instances: list[dict[str, Any]] | None = None
     if ec2_path.is_file():
@@ -138,6 +154,8 @@ def collect_dir(path: str | Path) -> ClusterSnapshot:
         namespaces=manifests["namespaces.json"],
         cluster_role_bindings=manifests["clusterrolebindings.json"],
         ec2_instances=ec2_instances,
+        ec2_node_classes=manifests.get("ec2nodeclasses.json"),
+        node_pools=manifests.get("nodepools.json"),
     )
 
 
@@ -167,7 +185,7 @@ def collect_live(
     destination = Path(output_dir)
     destination.mkdir(parents=True, exist_ok=True)
 
-    for filename, base_argv in LIVE_COMMANDS:
+    for filename, base_argv in (*LIVE_COMMANDS, *OPTIONAL_LIVE_COMMANDS):
         argv = list(base_argv)
         if context is not None:
             argv.extend(["--context", context])
@@ -185,6 +203,10 @@ def collect_live(
             raise RuntimeError("kubectl executable not found on PATH") from exc
         except subprocess.CalledProcessError as exc:
             stderr = (exc.stderr or "").strip()
+            if filename in _OPTIONAL_MANIFESTS and _MISSING_RESOURCE_TYPE_RE.search(stderr):
+                # Drop any stale manifest so the snapshot reflects the cluster as it is now.
+                (destination / filename).unlink(missing_ok=True)
+                continue
             raise RuntimeError(
                 f"Command {' '.join(argv)} failed (exit {exc.returncode}): {stderr}"
             ) from exc

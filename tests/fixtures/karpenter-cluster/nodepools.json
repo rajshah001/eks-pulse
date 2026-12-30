@@ -1,0 +1,176 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "apiVersion": "karpenter.sh/v1",
+      "kind": "NodePool",
+      "metadata": {
+        "name": "general",
+        "annotations": {
+          "meta.helm.sh/release-name": "karpenter-nodepools",
+          "meta.helm.sh/release-namespace": "karpenter"
+        }
+      },
+      "spec": {
+        "template": {
+          "metadata": {
+            "labels": {
+              "workload": "general"
+            }
+          },
+          "spec": {
+            "nodeClassRef": {
+              "group": "karpenter.k8s.aws",
+              "kind": "EC2NodeClass",
+              "name": "general"
+            },
+            "requirements": [
+              {
+                "key": "karpenter.sh/capacity-type",
+                "operator": "In",
+                "values": [
+                  "spot",
+                  "on-demand"
+                ]
+              },
+              {
+                "key": "kubernetes.io/arch",
+                "operator": "In",
+                "values": [
+                  "amd64"
+                ]
+              },
+              {
+                "key": "node.kubernetes.io/instance-type",
+                "operator": "In",
+                "values": [
+                  "m6i.large",
+                  "m6i.xlarge",
+                  "m7i.large",
+                  "m7i.xlarge"
+                ]
+              }
+            ],
+            "expireAfter": "720h"
+          }
+        },
+        "disruption": {
+          "consolidationPolicy": "WhenEmptyOrUnderutilized",
+          "consolidateAfter": "30s",
+          "budgets": [
+            {
+              "nodes": "25%",
+              "reasons": [
+                "Empty",
+                "Drifted",
+                "Underutilized"
+              ]
+            }
+          ]
+        },
+        "limits": {
+          "cpu": "100"
+        }
+      }
+    },
+    {
+      "apiVersion": "karpenter.sh/v1",
+      "kind": "NodePool",
+      "metadata": {
+        "name": "gpu-legacy",
+        "annotations": {
+          "meta.helm.sh/release-name": "karpenter-nodepools",
+          "meta.helm.sh/release-namespace": "karpenter"
+        }
+      },
+      "spec": {
+        "template": {
+          "spec": {
+            "nodeClassRef": {
+              "group": "karpenter.k8s.aws",
+              "kind": "EC2NodeClass",
+              "name": "gpu-legacy"
+            },
+            "requirements": [
+              {
+                "key": "karpenter.sh/capacity-type",
+                "operator": "In",
+                "values": [
+                  "spot"
+                ]
+              },
+              {
+                "key": "kubernetes.io/arch",
+                "operator": "In",
+                "values": [
+                  "amd64"
+                ]
+              },
+              {
+                "key": "node.kubernetes.io/instance-type",
+                "operator": "In",
+                "values": [
+                  "g5.xlarge",
+                  "g5.2xlarge"
+                ]
+              }
+            ],
+            "expireAfter": "Never"
+          }
+        },
+        "disruption": {
+          "consolidationPolicy": "WhenEmpty",
+          "consolidateAfter": "Never",
+          "budgets": [
+            {
+              "nodes": "0"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "apiVersion": "karpenter.sh/v1",
+      "kind": "NodePool",
+      "metadata": {
+        "name": "batch-custom"
+      },
+      "spec": {
+        "template": {
+          "spec": {
+            "nodeClassRef": {
+              "group": "karpenter.k8s.aws",
+              "kind": "EC2NodeClass",
+              "name": "batch-custom"
+            },
+            "requirements": [
+              {
+                "key": "karpenter.sh/capacity-type",
+                "operator": "In",
+                "values": [
+                  "spot",
+                  "on-demand"
+                ]
+              }
+            ],
+            "expireAfter": "336h"
+          }
+        },
+        "disruption": {
+          "consolidationPolicy": "WhenEmptyOrUnderutilized",
+          "budgets": [
+            {
+              "nodes": "0",
+              "schedule": "@daily",
+              "duration": "10m"
+            },
+            {
+              "nodes": "10%"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

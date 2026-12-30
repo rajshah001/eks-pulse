@@ -114,6 +114,10 @@ Exact commands executed by `collect_live()` (each saved as raw JSON):
 2. `kubectl get nodes -o json` -> `nodes.json`
 3. `kubectl get namespaces -o json` -> `namespaces.json`
 4. `kubectl get clusterrolebindings -o json` -> `clusterrolebindings.json`
+5. `kubectl get ec2nodeclasses -o json` -> `ec2nodeclasses.json` (optional)
+6. `kubectl get nodepools -o json` -> `nodepools.json` (optional)
+
+Commands 5 and 6 read the Karpenter CRDs. When the cluster does not serve the resource type, `kubectl` exits with `error: the server doesn't have a resource type "ec2nodeclasses"`; `collect_live()` treats only that error as "Karpenter is not installed", skips the file, and removes any stale copy left by an earlier scan. Any other `kubectl` failure on these two commands, such as an RBAC `Forbidden`, still fails the scan with exit code `1` so the `SEC-060` check cannot be skipped silently.
 
 To include EC2 Spot share scoring in an offline snapshot directory, save AWS EC2 inventory alongside those files as `ec2_instances.json`:
 
@@ -121,7 +125,14 @@ To include EC2 Spot share scoring in an offline snapshot directory, save AWS EC2
 aws ec2 describe-instances --output json > snapshot-dir/ec2_instances.json
 ```
 
-Note: live cluster execution is verified in the test suite only by mocking `subprocess.run`; it has not been run against a live EKS cluster during build verification.
+To include the Karpenter configuration check in an offline snapshot directory, also save both Karpenter manifests:
+
+```bash
+kubectl get ec2nodeclasses -o json > snapshot-dir/ec2nodeclasses.json
+kubectl get nodepools -o json > snapshot-dir/nodepools.json
+```
+
+Note: live cluster execution is verified in the test suite only by mocking `subprocess.run`; it has not been run against a live EKS cluster during build verification. The same holds for the Karpenter CRD-absent handling: its `kubectl` error text was read from the `kubectl` source, not observed against a cluster.
 
 ## Checks and Scoring
 
@@ -137,19 +148,56 @@ Each check result is weighted by severity (`CRITICAL=4`, `HIGH=3`, `MEDIUM=2`, `
 | `SEC-006` | Security | `MEDIUM` | Pod uses the `default` ServiceAccount without `automountServiceAccountToken: false` |
 | `SEC-007` | Security | `MEDIUM` | Namespace is missing the `pod-security.kubernetes.io/enforce` label (`WARN` if set to `privileged`) |
 | `SEC-008` | Security | `CRITICAL` | `ClusterRoleBinding` grants `cluster-admin` or `system:masters` to a non-system subject |
+| `SEC-060` | Security | `HIGH` | Karpenter `EC2NodeClass` or `NodePool` launches nodes with insecure settings: IMDSv2 not required, IMDS hop limit above `1`, a declared EBS volume without `encrypted: true`, node expiry disabled, or drift disruption blocked (`WARN` when a `Custom` AMI family declares no volumes; see [Karpenter Configuration Check](#karpenter-configuration-check-sec-060)) |
 | `FIN-001` | FinOps | `MEDIUM` | No node carries a `karpenter.sh/nodepool` label when `--expect-karpenter` is enabled |
 | `FIN-002` | FinOps | `MEDIUM` | Active EC2 Spot instance share is below the `60%` threshold (when `ec2_instances.json` is provided) |
 | `FIN-003` | FinOps | `HIGH` | Node requested CPU or memory exceeds `90%` of `status.allocatable` |
 | `FIN-004` | FinOps | `MEDIUM` | Node kubelet minor version lags the newest node in the cluster |
 
+## Karpenter Configuration Check (`SEC-060`)
+
+`SEC-060` audits the node launch settings of each Karpenter `EC2NodeClass` and `NodePool` in the snapshot and reports one `HIGH` result per object, listing every failed control in `detail`. Fields that are left unset are trusted to keep Karpenter's CRD defaults.
+
+- `EC2NodeClass`
+  - `spec.metadataOptions.httpTokens` must be unset or `required` (IMDSv2).
+  - `spec.metadataOptions.httpPutResponseHopLimit` must be unset or an integer `<= 1`. Unset only passes on `v1` objects; `v1beta1` defaulted it to `2`.
+  - Every declared `spec.blockDeviceMappings[].ebs` must set `encrypted: true`. An `EC2NodeClass` that declares no mappings passes with a built-in `amiFamily` (AL2, AL2023, Bottlerocket, Windows) because Karpenter's default volumes for those families are encrypted, and warns with `amiFamily: Custom`, where encryption depends on the AMI.
+- `NodePool`
+  - `spec.template.spec.expireAfter` (`spec.disruption.expireAfter` on `v1beta1`) must be unset (default `720h`) or a duration; an empty value or `Never` disables node expiry.
+  - No always-active `spec.disruption.budgets[]` entry may allow zero disruptions (`nodes: "0"` or `"0%"`) while covering the `Drifted` reason, because Karpenter then stops replacing drifted nodes. Budgets with a `schedule` and `duration` window, budgets scoped to other `reasons`, and NodePools that declare no budgets (Karpenter defaults to one `nodes: 10%` budget) pass.
+
+A snapshot with no `EC2NodeClass` or `NodePool` objects produces no `SEC-060` results, so clusters without Karpenter are neither penalized nor credited and their scores do not change.
+
+Actual output from running `.venv/bin/eks-pulse scan --input-dir tests/fixtures/karpenter-cluster --output /tmp/eks-pulse-karpenter-report.html` (a cluster with a hardened `general` pool, an insecure `gpu-legacy` pool, and a `batch-custom` pool on a `Custom` AMI):
+
+```text
+Overall score: 90.3% (31 PASS, 1 WARN, 3 FAIL)
+Security: 90.7% | FinOps: 88.2%
+Wrote html scorecard to /tmp/eks-pulse-karpenter-report.html
+exit=0
+```
+
+Actual `SEC-060` results from running `.venv/bin/eks-pulse scan --input-dir tests/fixtures/karpenter-cluster --format json --min-score 0 | jq -c '.results[] | select(.check_id == "SEC-060") | {status, resource, detail}'`:
+
+```text
+{"status":"PASS","resource":"ec2nodeclass/general","detail":"IMDSv2 is required with hop limit <= 1 and declared EBS volumes are encrypted."}
+{"status":"FAIL","resource":"ec2nodeclass/gpu-legacy","detail":"httpTokens=optional (IMDSv2 not required); httpPutResponseHopLimit=2 (exceeds 1); EBS volume(s) without ebs.encrypted: true: dev_xvda, dev_xvdb."}
+{"status":"WARN","resource":"ec2nodeclass/batch-custom","detail":"amiFamily Custom declares no blockDeviceMappings (EBS encryption depends on the AMI)."}
+{"status":"PASS","resource":"nodepool/general","detail":"expireAfter is 720h and disruption budgets do not block Drifted disruptions."}
+{"status":"FAIL","resource":"nodepool/gpu-legacy","detail":"spec.template.spec.expireAfter=Never (nodes never expire); always-active disruption budget(s) allow no Drifted disruptions (nodes: 0)."}
+{"status":"PASS","resource":"nodepool/batch-custom","detail":"expireAfter is 336h and disruption budgets do not block Drifted disruptions."}
+```
+
 ## Limits
 
 - **Static posture only**: `eks-pulse` evaluates point-in-time manifest snapshots. It does not observe runtime behavior, network traffic, audit logs, or admission controller decisions.
-- **No Kubernetes API-server calls**: `eks-pulse` does not embed a Kubernetes client library or talk to the API server directly; `--live` only invokes the four read-only `kubectl get` commands listed above.
+- **No Kubernetes API-server calls**: `eks-pulse` does not embed a Kubernetes client library or talk to the API server directly; `--live` only invokes the six read-only `kubectl get` commands listed above.
 - **No vulnerability scanning**: `eks-pulse` does not inspect container images, OS packages, SBOMs, or CVE databases.
 - **Kubelet data comes from the Node object**: kubelet version skew and allocatable capacity are read from `Node.status.nodeInfo.kubeletVersion` and `Node.status.allocatable`, not queried from kubelet endpoints.
 - **Requests-based right-sizing hints**: node CPU and memory percentages compare active pod `resources.requests` against node `status.allocatable`, not real-time utilization metrics from Metrics Server or Prometheus.
 - **Optional EC2 Spot data**: Spot share is only evaluated when an `ec2_instances.json` file from `aws ec2 describe-instances --output json` is present in `--input-dir`.
+- **Optional Karpenter data**: `SEC-060` is only evaluated when `ec2nodeclasses.json` and `nodepools.json` are present in `--input-dir`, or in `--live` mode when the cluster serves the Karpenter CRDs. Without them the check emits no results and does not affect the score.
+- **Declared EBS mappings only**: `SEC-060` assesses the `ebs` entries an `EC2NodeClass` declares in `spec.blockDeviceMappings`. Karpenter applies its encrypted AMI-family defaults only when no mappings are declared, so a partial override that leaves other devices to the AMI is not assessed.
 
 ## License
 
