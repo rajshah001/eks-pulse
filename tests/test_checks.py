@@ -461,6 +461,9 @@ def test_sec059_flags_trust_without_restrictive_source_conditions() -> None:
             _trust(),
         ),
     ]
+    single_statement = _role("single-statement-object", _trust())
+    single_statement["AssumeRolePolicyDocument"]["Statement"] = _trust()
+    roles.append(single_statement)
     results = check_pod_identity(_associations_for(*roles), roles, [])
 
     assert [(r.status, r.severity) for r in results] == [("FAIL", "HIGH")] * len(roles)
@@ -504,6 +507,14 @@ def test_sec059_default_and_cluster_admin_service_accounts() -> None:
             "roleRef": {"kind": "ClusterRole", "name": "view"},
             "subjects": [{"kind": "ServiceAccount", "name": "readonly-sa", "namespace": "prod"}],
         },
+        {
+            "metadata": {"name": "malformed-subjects"},
+            "roleRef": {"kind": "ClusterRole", "name": "cluster-admin"},
+            "subjects": [
+                "not-an-object",
+                {"kind": "ServiceAccount", "name": "broken-sa", "namespace": "prod"},
+            ],
+        },
     ]
     associations = [
         _association("prod", "api-server-sa", "scoped-role"),
@@ -513,6 +524,7 @@ def test_sec059_default_and_cluster_admin_service_accounts() -> None:
         _association("team", "worker-sa", "scoped-role"),
         _association("prod", "ops-sa", "scoped-role"),
         _association("prod", "readonly-sa", "scoped-role"),
+        _association("prod", "broken-sa", "scoped-role"),
     ]
     results = check_pod_identity(associations, roles, bindings)
     by_res = {r.resource: r for r in results}
@@ -520,6 +532,10 @@ def test_sec059_default_and_cluster_admin_service_accounts() -> None:
     assert by_res["podidentity/prod/api-server-sa"].status == "PASS"
     assert by_res["podidentity/prod/ops-sa"].status == "PASS"
     assert by_res["podidentity/prod/readonly-sa"].status == "PASS"
+
+    broken = by_res["podidentity/prod/broken-sa"]
+    assert broken.status == "FAIL"
+    assert "through ClusterRoleBinding 'malformed-subjects'" in broken.detail
 
     system_default = by_res["podidentity/kube-system/default"]
     assert system_default.status == "FAIL"
