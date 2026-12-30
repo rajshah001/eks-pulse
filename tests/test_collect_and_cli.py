@@ -17,6 +17,7 @@ from eks_pulse.finops import run_finops_checks
 from eks_pulse.score import compute_score
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "small-cluster"
+POD_IDENTITY_FIXTURE_DIR = Path(__file__).parent / "fixtures" / "pod-identity"
 runner = CliRunner()
 
 
@@ -28,6 +29,8 @@ def test_collect_dir_loads_small_cluster_fixture() -> None:
     assert len(snapshot.cluster_role_bindings) == 2
     assert snapshot.ec2_instances is not None
     assert len(snapshot.ec2_instances) == 2
+    assert snapshot.pod_identity_associations is None
+    assert snapshot.iam_roles is None
 
 
 def test_collect_dir_errors_on_missing_dir_or_missing_manifest(tmp_path: Path) -> None:
@@ -46,6 +49,58 @@ def test_collect_dir_allows_missing_optional_ec2_file(tmp_path: Path) -> None:
     snapshot = collect_dir(tmp_path)
     assert snapshot.ec2_instances is None
     assert snapshot.pods == []
+
+
+def _write_required_manifests(directory: Path) -> None:
+    empty_list = json.dumps({"apiVersion": "v1", "kind": "List", "items": []})
+    for filename, _ in LIVE_COMMANDS:
+        (directory / filename).write_text(empty_list, encoding="utf-8")
+
+
+def test_collect_dir_loads_optional_pod_identity_and_iam_exports(tmp_path: Path) -> None:
+    _write_required_manifests(tmp_path)
+    associations = [
+        {
+            "namespace": "payments",
+            "serviceAccount": "api-server-sa",
+            "iamRole": "arn:aws:iam::111122223333:role/payments-api-prod",
+        }
+    ]
+    roles = [
+        {
+            "RoleName": "payments-api-prod",
+            "Arn": "arn:aws:iam::111122223333:role/payments-api-prod",
+        }
+    ]
+    (tmp_path / "podidentityassociations.json").write_text(
+        json.dumps({"associations": associations}), encoding="utf-8"
+    )
+    (tmp_path / "iam_roles.json").write_text(json.dumps({"Roles": roles}), encoding="utf-8")
+
+    snapshot = collect_dir(tmp_path)
+    assert snapshot.pod_identity_associations == associations
+    assert snapshot.iam_roles == roles
+
+
+def test_collect_dir_accepts_bare_arrays_and_rejects_malformed_aws_exports(
+    tmp_path: Path,
+) -> None:
+    _write_required_manifests(tmp_path)
+    (tmp_path / "podidentityassociations.json").write_text("[]", encoding="utf-8")
+    assert collect_dir(tmp_path).pod_identity_associations == []
+
+    roles_file = tmp_path / "iam_roles.json"
+    roles_file.write_text('{"Roles": {}}', encoding="utf-8")
+    with pytest.raises(ValueError, match="'Roles' must be a JSON array"):
+        collect_dir(tmp_path)
+
+    roles_file.write_text('{"Roles": ["not-an-object"]}', encoding="utf-8")
+    with pytest.raises(ValueError, match="must be a JSON object"):
+        collect_dir(tmp_path)
+
+    roles_file.write_text('{"Policies": []}', encoding="utf-8")
+    with pytest.raises(ValueError, match="'Roles' key"):
+        collect_dir(tmp_path)
 
 
 def test_collect_live_runs_readonly_kubectl_commands_without_shell(tmp_path: Path) -> None:
@@ -197,3 +252,49 @@ def test_end_to_end_html_contains_overall_score_and_all_fail_resources(tmp_path:
     assert "<link" not in html_text.lower()
     assert "http://" not in html_text.lower()
     assert "https://" not in html_text.lower()
+
+
+def test_sec059_end_to_end_on_pod_identity_fixture(tmp_path: Path) -> None:
+    snapshot = collect_dir(POD_IDENTITY_FIXTURE_DIR)
+    assert len(snapshot.pod_identity_associations) == 6
+    assert len(snapshot.iam_roles) == 6
+
+    sec059 = {r.resource: r for r in run_security_checks(snapshot) if r.check_id == "SEC-059"}
+    assert {resource: r.status for resource, r in sec059.items()} == {
+        "podidentity/payments/api-server-sa": "PASS",
+        "podidentity/platform/deploy-bot-sa": "PASS",
+        "podidentity/legacy/default": "FAIL",
+        "podidentity/kube-system/default": "FAIL",
+        "podidentity/platform/cluster-ops-sa": "FAIL",
+        "podidentity/reporting/report-generator-sa": "WARN",
+    }
+
+    # This association names its role by an ARN that omits the role's path.
+    system_default = sec059["podidentity/kube-system/default"].detail
+    assert "system namespace 'kube-system'" in system_default
+    assert "IAM role 'addon-cni-helper' allows pods.eks.amazonaws.com" in system_default
+
+    report_path = tmp_path / "scorecard.html"
+    res = runner.invoke(
+        app,
+        [
+            "scan",
+            "--input-dir",
+            str(POD_IDENTITY_FIXTURE_DIR),
+            "--output",
+            str(report_path),
+            "--min-score",
+            "0",
+        ],
+    )
+    assert res.exit_code == 0
+    html_text = report_path.read_text(encoding="utf-8")
+    assert "SEC-059" in html_text
+    for resource in ("podidentity/legacy/default", "podidentity/kube-system/default"):
+        assert resource in html_text
+    assert "ec2-worker" not in html_text
+
+
+def test_sec059_is_skipped_when_pod_identity_exports_are_absent() -> None:
+    snapshot = collect_dir(FIXTURE_DIR)
+    assert not [r for r in run_security_checks(snapshot) if r.check_id == "SEC-059"]

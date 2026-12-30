@@ -1,0 +1,82 @@
+{
+  "associations": [
+    {
+      "clusterName": "prod-cluster",
+      "namespace": "payments",
+      "serviceAccount": "api-server-sa",
+      "associationArn": "arn:aws:eks:us-east-1:111122223333:podidentityassociation/prod-cluster/a-9f2c41d7b3e8a5c6d0",
+      "associationId": "a-9f2c41d7b3e8a5c6d0",
+      "iamRole": "arn:aws:iam::111122223333:role/payments-api-prod",
+      "tags": {
+        "environment": "prod",
+        "team": "payments"
+      },
+      "createdAt": "2026-11-03T10:15:00+00:00",
+      "modifiedAt": "2026-11-03T10:15:00+00:00"
+    },
+    {
+      "clusterName": "prod-cluster",
+      "namespace": "platform",
+      "serviceAccount": "deploy-bot-sa",
+      "associationArn": "arn:aws:eks:us-east-1:111122223333:podidentityassociation/prod-cluster/a-4d81e9f2a6c0b7e3f5",
+      "associationId": "a-4d81e9f2a6c0b7e3f5",
+      "iamRole": "arn:aws:iam::111122223333:role/deploy-bot",
+      "tags": {
+        "environment": "prod",
+        "team": "platform"
+      },
+      "createdAt": "2026-10-21T08:40:00+00:00",
+      "modifiedAt": "2026-10-21T08:40:00+00:00"
+    },
+    {
+      "clusterName": "prod-cluster",
+      "namespace": "legacy",
+      "serviceAccount": "default",
+      "associationArn": "arn:aws:eks:us-east-1:111122223333:podidentityassociation/prod-cluster/a-7b3e5a1d9c2f4e6a8b",
+      "associationId": "a-7b3e5a1d9c2f4e6a8b",
+      "iamRole": "arn:aws:iam::111122223333:role/legacy-s3-access",
+      "tags": {},
+      "createdAt": "2025-02-12T16:05:00+00:00",
+      "modifiedAt": "2025-02-12T16:05:00+00:00"
+    },
+    {
+      "clusterName": "prod-cluster",
+      "namespace": "kube-system",
+      "serviceAccount": "default",
+      "associationArn": "arn:aws:eks:us-east-1:111122223333:podidentityassociation/prod-cluster/a-2c8d0e4f6a1b3c7d9e",
+      "associationId": "a-2c8d0e4f6a1b3c7d9e",
+      "iamRole": "arn:aws:iam::111122223333:role/addon-cni-helper",
+      "tags": {},
+      "createdAt": "2025-06-30T11:20:00+00:00",
+      "modifiedAt": "2025-06-30T11:20:00+00:00"
+    },
+    {
+      "clusterName": "prod-cluster",
+      "namespace": "platform",
+      "serviceAccount": "cluster-ops-sa",
+      "associationArn": "arn:aws:eks:us-east-1:111122223333:podidentityassociation/prod-cluster/a-5e9f1c7b3d2a8e4f6c",
+      "associationId": "a-5e9f1c7b3d2a8e4f6c",
+      "iamRole": "arn:aws:iam::111122223333:role/cluster-ops-admin",
+      "tags": {
+        "environment": "prod",
+        "team": "platform"
+      },
+      "createdAt": "2026-01-14T13:00:00+00:00",
+      "modifiedAt": "2026-01-14T13:00:00+00:00"
+    },
+    {
+      "clusterName": "prod-cluster",
+      "namespace": "reporting",
+      "serviceAccount": "report-generator-sa",
+      "associationArn": "arn:aws:eks:us-east-1:111122223333:podidentityassociation/prod-cluster/a-8a4b6c2d0e9f1b7c3d",
+      "associationId": "a-8a4b6c2d0e9f1b7c3d",
+      "iamRole": "arn:aws:iam::111122223333:role/report-generator",
+      "tags": {
+        "environment": "prod",
+        "team": "finance"
+      },
+      "createdAt": "2026-09-08T09:55:00+00:00",
+      "modifiedAt": "2026-09-08T09:55:00+00:00"
+    }
+  ]
+}
