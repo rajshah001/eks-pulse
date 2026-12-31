@@ -114,12 +114,15 @@ Exact commands executed by `collect_live()` (each saved as raw JSON):
 2. `kubectl get nodes -o json` -> `nodes.json`
 3. `kubectl get namespaces -o json` -> `namespaces.json`
 4. `kubectl get clusterrolebindings -o json` -> `clusterrolebindings.json`
+5. `kubectl get serviceaccounts -A -o json` -> `serviceaccounts.json`
 
 To include EC2 Spot share scoring in an offline snapshot directory, save AWS EC2 inventory alongside those files as `ec2_instances.json`:
 
 ```bash
 aws ec2 describe-instances --output json > snapshot-dir/ec2_instances.json
 ```
+
+To include `SEC-062` IRSA trust policy scoring, save the IAM roles named in ServiceAccount `eks.amazonaws.com/role-arn` annotations alongside those files as `iam_roles.json`. Accepted shapes are the output of `aws iam get-role --role-name NAME --output json` (one role), a `{"Roles": [...]}` document such as the output of `aws iam list-roles --output json`, or a bare JSON array of role records. A trust policy document may be a JSON object, a JSON string, or a URL-encoded JSON string. A role that is missing from the file, or whose trust policy cannot be decoded, is reported as `WARN` (not verified) together with the `aws iam get-role` command for that role.
 
 Note: live cluster execution is verified in the test suite only by mocking `subprocess.run`; it has not been run against a live EKS cluster during build verification.
 
@@ -137,15 +140,42 @@ Each check result is weighted by severity (`CRITICAL=4`, `HIGH=3`, `MEDIUM=2`, `
 | `SEC-006` | Security | `MEDIUM` | Pod uses the `default` ServiceAccount without `automountServiceAccountToken: false` |
 | `SEC-007` | Security | `MEDIUM` | Namespace is missing the `pod-security.kubernetes.io/enforce` label (`WARN` if set to `privileged`) |
 | `SEC-008` | Security | `CRITICAL` | `ClusterRoleBinding` grants `cluster-admin` or `system:masters` to a non-system subject |
+| `SEC-062` | Security | `HIGH` | IRSA role trust policy grants `sts:AssumeRoleWithWebIdentity` to an EKS OIDC provider without an exact `:sub` (`system:serviceaccount:<namespace>:<sa>`) or `:aud` condition, or with a wildcard subject (`FAIL` when any ServiceAccount in the cluster can assume the role; `WARN` for a namespace-wide `:sub` wildcard, a missing exact `:aud`, or a trust policy that could not be read) |
 | `FIN-001` | FinOps | `MEDIUM` | No node carries a `karpenter.sh/nodepool` label when `--expect-karpenter` is enabled |
 | `FIN-002` | FinOps | `MEDIUM` | Active EC2 Spot instance share is below the `60%` threshold (when `ec2_instances.json` is provided) |
 | `FIN-003` | FinOps | `HIGH` | Node requested CPU or memory exceeds `90%` of `status.allocatable` |
 | `FIN-004` | FinOps | `MEDIUM` | Node kubelet minor version lags the newest node in the cluster |
 
+### IRSA trust policy example (`SEC-062`)
+
+The synthetic `tests/fixtures/irsa-cluster` snapshot pairs IRSA-annotated ServiceAccounts with exported IAM roles:
+
+```bash
+eks-pulse scan --input-dir tests/fixtures/irsa-cluster --format json --min-score 0
+```
+
+Actual output from running that command (one of the two `FAIL` results; `SEC-062` also reports three `WARN` and one `PASS` result for this snapshot):
+
+```text
+{
+  "check_id": "SEC-062",
+  "severity": "HIGH",
+  "resource": "serviceaccount/legacy/cluster-reader",
+  "status": "FAIL",
+  "detail": "IRSA role \"any-service-account\": \":sub\" StringLike \"system:serviceaccount:*:*\" matches any service account in the cluster; has no exact \":aud\" condition such as \"sts.amazonaws.com\". Use {\"StringEquals\": {\"oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D46D319BCE2F3B14:sub\": \"system:serviceaccount:legacy:cluster-reader\", \"oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D46D319BCE2F3B14:aud\": \"sts.amazonaws.com\"}}",
+  "category": "security"
+}
+```
+
+The `Use {...}` value is the least-privilege `Condition` for that ServiceAccount. Its keys name the OIDC provider from the role's own trust policy, because IAM evaluates a web identity token's `:sub` and `:aud` claims under the provider's full path (`oidc.eks.<region>.amazonaws.com/id/<id>`), not under the hostname alone. When the trust policy names no usable provider (for example, a wildcard `Federated` principal), the keys hold `<region>` and `<oidc-id>` placeholders; replace them with the `Federated` principal path of a working IRSA role for the same cluster.
+
+
 ## Limits
 
 - **Static posture only**: `eks-pulse` evaluates point-in-time manifest snapshots. It does not observe runtime behavior, network traffic, audit logs, or admission controller decisions.
-- **No Kubernetes API-server calls**: `eks-pulse` does not embed a Kubernetes client library or talk to the API server directly; `--live` only invokes the four read-only `kubectl get` commands listed above.
+- **No Kubernetes API-server calls**: `eks-pulse` does not embed a Kubernetes client library or talk to the API server directly; `--live` only invokes the five read-only `kubectl get` commands listed above.
+- **No AWS API calls**: `eks-pulse` never calls the AWS API, including in `--live` mode. EC2 Spot share and `SEC-062` IRSA trust policy scoring depend entirely on `ec2_instances.json` and `iam_roles.json` being present in `--input-dir`.
+- **IRSA scope**: `SEC-062` evaluates only ServiceAccounts annotated with `eks.amazonaws.com/role-arn`, and only trust policy statements that allow `sts:AssumeRoleWithWebIdentity` from an EKS OIDC provider (`oidc.eks.<region>.amazonaws.com` or `oidc.eks.<region>.amazonaws.com.cn`) or a wildcard `Federated` principal. It checks `:sub` and `:aud` conditions only: it does not verify that the OIDC provider ID is pinned to this cluster, does not evaluate the role's permission policies, and does not cover EKS Pod Identity associations.
 - **No vulnerability scanning**: `eks-pulse` does not inspect container images, OS packages, SBOMs, or CVE databases.
 - **Kubelet data comes from the Node object**: kubelet version skew and allocatable capacity are read from `Node.status.nodeInfo.kubeletVersion` and `Node.status.allocatable`, not queried from kubelet endpoints.
 - **Requests-based right-sizing hints**: node CPU and memory percentages compare active pod `resources.requests` against node `status.allocatable`, not real-time utilization metrics from Metrics Server or Prometheus.

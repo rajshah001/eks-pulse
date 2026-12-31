@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from html import escape
+
 from eks_pulse.checks import Result
 from eks_pulse.render import render_html, render_json
 from eks_pulse.score import compute_score
@@ -112,3 +114,13 @@ def test_render_json_structure() -> None:
     payload = render_json(results, summary, min_score=80.0)
     assert '"overall_score": 100.0' in payload
     assert '"gate_passed": true' in payload
+
+
+def test_render_html_keeps_long_finding_detail_intact() -> None:
+    detail = (
+        'Use {"StringEquals": {"oidc.eks.us-east-1.amazonaws.com/'
+        'id/EXAMPLED539D46D319BCE2F3B14:aud": "sts.amazonaws.com"}}' + " " + "x" * 340
+    )
+    results = [Result("SEC-001", "CRITICAL", "prod/p1/c1", "FAIL", detail, "security")]
+    doc = render_html(results, compute_score(results))
+    assert f"<td>{escape(detail, quote=True)}</td>" in doc

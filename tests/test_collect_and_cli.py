@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from html import escape
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -26,8 +27,38 @@ def test_collect_dir_loads_small_cluster_fixture() -> None:
     assert len(snapshot.nodes) == 2
     assert len(snapshot.namespaces) == 2
     assert len(snapshot.cluster_role_bindings) == 2
+    assert len(snapshot.service_accounts) == 3
+    assert snapshot.iam_roles is None
     assert snapshot.ec2_instances is not None
     assert len(snapshot.ec2_instances) == 2
+
+
+def test_collect_dir_iam_roles_optional_and_accepts_get_role_list_roles_and_array(
+    tmp_path: Path,
+) -> None:
+    empty_list = json.dumps({"apiVersion": "v1", "kind": "List", "items": []})
+    for filename, _ in LIVE_COMMANDS:
+        if filename != "serviceaccounts.json":
+            (tmp_path / filename).write_text(empty_list, encoding="utf-8")
+
+    with pytest.raises(FileNotFoundError, match="serviceaccounts.json"):
+        collect_dir(tmp_path)
+
+    (tmp_path / "serviceaccounts.json").write_text(empty_list, encoding="utf-8")
+    snapshot = collect_dir(tmp_path)
+    assert snapshot.service_accounts == []
+    assert snapshot.iam_roles is None
+
+    role = {"RoleName": "s3-reader", "Arn": "arn:aws:iam::111122223333:role/s3-reader"}
+    iam_path = tmp_path / "iam_roles.json"
+    for document in ({"Role": role}, {"Roles": [role]}, [role]):
+        iam_path.write_text(json.dumps(document), encoding="utf-8")
+        assert collect_dir(tmp_path).iam_roles == [role]
+
+    for malformed in ('{"Roles": "s3-reader"}', "[1]", '{"Account": {}}', "[] []"):
+        iam_path.write_text(malformed, encoding="utf-8")
+        with pytest.raises(ValueError):
+            collect_dir(tmp_path)
 
 
 def test_collect_dir_errors_on_missing_dir_or_missing_manifest(tmp_path: Path) -> None:
@@ -197,3 +228,61 @@ def test_end_to_end_html_contains_overall_score_and_all_fail_resources(tmp_path:
     assert "<link" not in html_text.lower()
     assert "http://" not in html_text.lower()
     assert "https://" not in html_text.lower()
+
+
+IRSA_FIXTURE_DIR = Path(__file__).parent / "fixtures" / "irsa-cluster"
+# ServiceAccounts without an IRSA annotation, or bound to a role without an EKS OIDC
+# grant, produce no SEC-062 result at all.
+EXPECTED_IRSA_STATUSES = {
+    "serviceaccount/payments/s3-reader": "PASS",
+    "serviceaccount/payments/invoice-worker": "WARN",
+    "serviceaccount/payments/queue-poller": "WARN",
+    "serviceaccount/legacy/cluster-reader": "FAIL",
+    "serviceaccount/legacy/aud-only": "FAIL",
+    "serviceaccount/legacy/report-generator": "WARN",
+}
+CLUSTER_READER_REMEDIATION = (
+    '{"StringEquals": {"oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D46D319BCE2F3B14:sub": '
+    '"system:serviceaccount:legacy:cluster-reader", '
+    '"oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D46D319BCE2F3B14:aud": "sts.amazonaws.com"}}'
+)
+
+
+def test_sec062_statuses_and_skips_through_run_security_checks() -> None:
+    snapshot = collect_dir(IRSA_FIXTURE_DIR)
+    assert len(snapshot.service_accounts) == 9
+    assert len(snapshot.iam_roles) == 6
+
+    results = {r.resource: r for r in run_security_checks(snapshot) if r.check_id == "SEC-062"}
+    assert {resource: r.status for resource, r in results.items()} == EXPECTED_IRSA_STATUSES
+    assert all(r.severity == "HIGH" and r.category == "security" for r in results.values())
+    assert CLUSTER_READER_REMEDIATION in results["serviceaccount/legacy/cluster-reader"].detail
+    # The remediation block names the ServiceAccount being reported on.
+    assert CLUSTER_READER_REMEDIATION not in results["serviceaccount/legacy/aud-only"].detail
+    missing_export = results["serviceaccount/legacy/report-generator"].detail
+    assert "aws iam get-role --role-name report-generator --output json" in missing_export
+
+
+def test_sec062_cli_json_html_and_table_carry_full_remediation(tmp_path: Path) -> None:
+    scan_args = ["scan", "--input-dir", str(IRSA_FIXTURE_DIR), "--min-score", "0"]
+
+    json_res = runner.invoke(app, [*scan_args, "--format", "json"])
+    assert json_res.exit_code == 0
+    payload = json.loads(json_res.stdout)
+    sec062 = {r["resource"]: r for r in payload["results"] if r["check_id"] == "SEC-062"}
+    assert {resource: r["status"] for resource, r in sec062.items()} == EXPECTED_IRSA_STATUSES
+    assert CLUSTER_READER_REMEDIATION in sec062["serviceaccount/legacy/cluster-reader"]["detail"]
+
+    report_path = tmp_path / "irsa-report.html"
+    html_res = runner.invoke(app, [*scan_args, "--format", "html", "--output", str(report_path)])
+    assert html_res.exit_code == 0
+    html_text = report_path.read_text(encoding="utf-8")
+    assert '<td class="mono">SEC-062</td>' in html_text
+    for result in sec062.values():
+        if result["status"] != "PASS":
+            # The whole finding, including its exact remediation block, reaches the report.
+            assert f"<td>{escape(result['detail'], quote=True)}</td>" in html_text
+
+    table_res = runner.invoke(app, [*scan_args, "--format", "table"])
+    assert table_res.exit_code == 0
+    assert "SEC-062" in table_res.stdout
