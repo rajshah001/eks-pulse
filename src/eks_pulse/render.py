@@ -354,7 +354,7 @@ def render_html(
             f"<td>{_esc(_CATEGORY_LABELS.get(item.category, item.category))}</td>"
             f'<td class="mono">{_esc(item.check_id)}</td>'
             f'<td class="mono">{_esc(item.resource)}</td>'
-            f"<td>{_esc(sanitize_text(item.detail, max_len=300))}</td>"
+            f"<td>{_esc(sanitize_text(item.detail, max_len=600))}</td>"
             "</tr>"
             for item in findings
         )
