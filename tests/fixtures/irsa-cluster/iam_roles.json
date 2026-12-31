@@ -6,7 +6,7 @@
       "RoleId": "AROAEXAMPLE0000000001",
       "Arn": "arn:aws:iam::111122223333:role/payments-s3-reader",
       "CreateDate": "2025-03-04T10:15:00Z",
-      "AssumeRolePolicyDocument": "{\n  \"Version\": \"2012-10-17\",\n  \"Statement\": [\n    {\n      \"Effect\": \"Allow\",\n      \"Principal\": {\n        \"Federated\": \"arn:aws:iam::111122223333:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D46D319BCE2F3B14\"\n      },\n      \"Action\": \"sts:AssumeRoleWithWebIdentity\",\n      \"Condition\": {\n        \"StringEquals\": {\n          \"oidc.eks.us-east-1.amazonaws.com:sub\": \"system:serviceaccount:payments:s3-reader\",\n          \"oidc.eks.us-east-1.amazonaws.com:aud\": \"sts.amazonaws.com\"\n        }\n      }\n    }\n  ]\n}"
+      "AssumeRolePolicyDocument": "{\n  \"Version\": \"2012-10-17\",\n  \"Statement\": [\n    {\n      \"Effect\": \"Allow\",\n      \"Principal\": {\n        \"Federated\": \"arn:aws:iam::111122223333:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D46D319BCE2F3B14\"\n      },\n      \"Action\": \"sts:AssumeRoleWithWebIdentity\",\n      \"Condition\": {\n        \"StringEquals\": {\n          \"oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D46D319BCE2F3B14:sub\": \"system:serviceaccount:payments:s3-reader\",\n          \"oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D46D319BCE2F3B14:aud\": \"sts.amazonaws.com\"\n        }\n      }\n    }\n  ]\n}"
     },
     {
       "Path": "/",
@@ -14,7 +14,7 @@
       "RoleId": "AROAEXAMPLE0000000002",
       "Arn": "arn:aws:iam::111122223333:role/any-service-account",
       "CreateDate": "2025-03-04T10:20:00Z",
-      "AssumeRolePolicyDocument": "%7B%0A%20%20%22Version%22%3A%20%222012-10-17%22%2C%0A%20%20%22Statement%22%3A%20%5B%0A%20%20%20%20%7B%0A%20%20%20%20%20%20%22Effect%22%3A%20%22Allow%22%2C%0A%20%20%20%20%20%20%22Principal%22%3A%20%7B%0A%20%20%20%20%20%20%20%20%22Federated%22%3A%20%22arn%3Aaws%3Aiam%3A%3A111122223333%3Aoidc-provider%2Foidc.eks.us-east-1.amazonaws.com%2Fid%2FEXAMPLED539D46D319BCE2F3B14%22%0A%20%20%20%20%20%20%7D%2C%0A%20%20%20%20%20%20%22Action%22%3A%20%22sts%3AAssumeRoleWithWebIdentity%22%2C%0A%20%20%20%20%20%20%22Condition%22%3A%20%7B%0A%20%20%20%20%20%20%20%20%22StringLike%22%3A%20%7B%0A%20%20%20%20%20%20%20%20%20%20%22oidc.eks.us-east-1.amazonaws.com%3Asub%22%3A%20%22system%3Aserviceaccount%3A%2A%3A%2A%22%0A%20%20%20%20%20%20%20%20%7D%0A%20%20%20%20%20%20%7D%0A%20%20%20%20%7D%0A%20%20%5D%0A%7D"
+      "AssumeRolePolicyDocument": "%7B%0A%20%20%22Version%22%3A%20%222012-10-17%22%2C%0A%20%20%22Statement%22%3A%20%5B%0A%20%20%20%20%7B%0A%20%20%20%20%20%20%22Effect%22%3A%20%22Allow%22%2C%0A%20%20%20%20%20%20%22Principal%22%3A%20%7B%0A%20%20%20%20%20%20%20%20%22Federated%22%3A%20%22arn%3Aaws%3Aiam%3A%3A111122223333%3Aoidc-provider%2Foidc.eks.us-east-1.amazonaws.com%2Fid%2FEXAMPLED539D46D319BCE2F3B14%22%0A%20%20%20%20%20%20%7D%2C%0A%20%20%20%20%20%20%22Action%22%3A%20%22sts%3AAssumeRoleWithWebIdentity%22%2C%0A%20%20%20%20%20%20%22Condition%22%3A%20%7B%0A%20%20%20%20%20%20%20%20%22StringLike%22%3A%20%7B%0A%20%20%20%20%20%20%20%20%20%20%22oidc.eks.us-east-1.amazonaws.com%2Fid%2FEXAMPLED539D46D319BCE2F3B14%3Asub%22%3A%20%22system%3Aserviceaccount%3A%2A%3A%2A%22%0A%20%20%20%20%20%20%20%20%7D%0A%20%20%20%20%20%20%7D%0A%20%20%20%20%7D%0A%20%20%5D%0A%7D"
     },
     {
       "Path": "/",
@@ -22,7 +22,7 @@
       "RoleId": "AROAEXAMPLE0000000003",
       "Arn": "arn:aws:iam::111122223333:role/audience-only",
       "CreateDate": "2025-03-04T10:25:00Z",
-      "AssumeRolePolicyDocument": "{\n  \"Version\": \"2012-10-17\",\n  \"Statement\": [\n    {\n      \"Effect\": \"Allow\",\n      \"Principal\": {\n        \"Federated\": \"arn:aws:iam::111122223333:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D46D319BCE2F3B14\"\n      },\n      \"Action\": \"sts:AssumeRoleWithWebIdentity\",\n      \"Condition\": {\n        \"StringEquals\": {\n          \"oidc.eks.us-east-1.amazonaws.com:aud\": \"sts.amazonaws.com\"\n        }\n      }\n    }\n  ]\n}"
+      "AssumeRolePolicyDocument": "{\n  \"Version\": \"2012-10-17\",\n  \"Statement\": [\n    {\n      \"Effect\": \"Allow\",\n      \"Principal\": {\n        \"Federated\": \"arn:aws:iam::111122223333:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D46D319BCE2F3B14\"\n      },\n      \"Action\": \"sts:AssumeRoleWithWebIdentity\",\n      \"Condition\": {\n        \"StringEquals\": {\n          \"oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D46D319BCE2F3B14:aud\": \"sts.amazonaws.com\"\n        }\n      }\n    }\n  ]\n}"
     },
     {
       "Path": "/",
@@ -30,7 +30,7 @@
       "RoleId": "AROAEXAMPLE0000000004",
       "Arn": "arn:aws:iam::111122223333:role/payments-namespace",
       "CreateDate": "2025-03-04T10:30:00Z",
-      "AssumeRolePolicyDocument": "{\n  \"Version\": \"2012-10-17\",\n  \"Statement\": [\n    {\n      \"Effect\": \"Allow\",\n      \"Principal\": {\n        \"Federated\": \"arn:aws:iam::111122223333:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D46D319BCE2F3B14\"\n      },\n      \"Action\": \"sts:AssumeRoleWithWebIdentity\",\n      \"Condition\": {\n        \"StringLike\": {\n          \"oidc.eks.us-east-1.amazonaws.com:sub\": \"system:serviceaccount:payments:*\",\n          \"oidc.eks.us-east-1.amazonaws.com:aud\": \"sts.amazonaws.com\"\n        }\n      }\n    }\n  ]\n}"
+      "AssumeRolePolicyDocument": "{\n  \"Version\": \"2012-10-17\",\n  \"Statement\": [\n    {\n      \"Effect\": \"Allow\",\n      \"Principal\": {\n        \"Federated\": \"arn:aws:iam::111122223333:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D46D319BCE2F3B14\"\n      },\n      \"Action\": \"sts:AssumeRoleWithWebIdentity\",\n      \"Condition\": {\n        \"StringLike\": {\n          \"oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D46D319BCE2F3B14:sub\": \"system:serviceaccount:payments:*\",\n          \"oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D46D319BCE2F3B14:aud\": \"sts.amazonaws.com\"\n        }\n      }\n    }\n  ]\n}"
     },
     {
       "Path": "/",
@@ -38,7 +38,7 @@
       "RoleId": "AROAEXAMPLE0000000005",
       "Arn": "arn:aws:iam::111122223333:role/no-audience",
       "CreateDate": "2025-03-04T10:35:00Z",
-      "AssumeRolePolicyDocument": "{\n  \"Version\": \"2012-10-17\",\n  \"Statement\": [\n    {\n      \"Effect\": \"Allow\",\n      \"Principal\": {\n        \"Federated\": \"arn:aws:iam::111122223333:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D46D319BCE2F3B14\"\n      },\n      \"Action\": \"sts:AssumeRoleWithWebIdentity\",\n      \"Condition\": {\n        \"StringEquals\": {\n          \"oidc.eks.us-east-1.amazonaws.com:sub\": \"system:serviceaccount:payments:queue-poller\"\n        }\n      }\n    }\n  ]\n}"
+      "AssumeRolePolicyDocument": "{\n  \"Version\": \"2012-10-17\",\n  \"Statement\": [\n    {\n      \"Effect\": \"Allow\",\n      \"Principal\": {\n        \"Federated\": \"arn:aws:iam::111122223333:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D46D319BCE2F3B14\"\n      },\n      \"Action\": \"sts:AssumeRoleWithWebIdentity\",\n      \"Condition\": {\n        \"StringEquals\": {\n          \"oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D46D319BCE2F3B14:sub\": \"system:serviceaccount:payments:queue-poller\"\n        }\n      }\n    }\n  ]\n}"
     },
     {
       "Path": "/",

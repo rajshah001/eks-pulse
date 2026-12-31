@@ -29,9 +29,11 @@ _IRSA_ROLE_ARN_ANNOTATION = "eks.amazonaws.com/role-arn"
 _STS_AUDIENCE = "sts.amazonaws.com"
 _SERVICE_ACCOUNT_SUBJECT_PREFIX = "system:serviceaccount:"
 _SCOPING_OPERATORS = frozenset({"StringEquals", "StringLike"})
+_PLACEHOLDER_OIDC_PROVIDER = "oidc.eks.<region>.amazonaws.com/id/<oidc-id>"
 
 _EKS_OIDC_HOST_RE = re.compile(r"^oidc\.eks\.[a-z0-9-]+\.amazonaws\.com(?:\.cn)?$")
-_FEDERATED_ARN_RE = re.compile(r"^arn:[^:]*:iam::[^:]*:oidc-provider/([^/]+)")
+_FEDERATED_ARN_RE = re.compile(r"^arn:[^:]*:iam::[^:]*:oidc-provider/([^/]+)(/.*)?", re.DOTALL)
+_OIDC_PROVIDER_PATH_RE = re.compile(r"(?:/[A-Za-z0-9._~-]+)+")
 _ROLE_ARN_RE = re.compile(r"^arn:[^:]*:iam::[^:]*:role/(?:.*/)?([^/]+)$")
 _SERVICE_ACCOUNT_SUBJECT_RE = re.compile(r"^system:serviceaccount:([^:]*):(.*)")
 _WILDCARD_SPLIT_RE = re.compile(r"[*?]")
@@ -612,6 +614,23 @@ def _eks_oidc_host(principal: str) -> str | None:
     return None
 
 
+def _eks_oidc_provider(principal: str) -> str | None:
+    """Return the ``<host>/id/<id>`` OIDC provider named by a Federated principal ARN.
+
+    IAM evaluates a web identity token's ``:sub`` and ``:aud`` claims under the keys
+    of the provider's full path, so the host alone is never enough. The path is
+    returned verbatim only when every segment is URL-safe; anything else yields None
+    so the caller suggests a placeholder rather than a provider that does not exist.
+    """
+    match = _FEDERATED_ARN_RE.match(principal)
+    if match is None or _EKS_OIDC_HOST_RE.fullmatch(match.group(1)) is None:
+        return None
+    host, path = match.groups()
+    if path is None or _OIDC_PROVIDER_PATH_RE.fullmatch(path) is None:
+        return None
+    return host + path
+
+
 def _is_web_identity_action(action: Any) -> bool:
     names = [action] if isinstance(action, str) else _as_list(action)
     for name in names:
@@ -720,19 +739,23 @@ def _expected_condition(
     namespace: str,
     name: str,
 ) -> str:
-    """Serialize the least-privilege Condition block for one ServiceAccount."""
-    hosts = [
-        host
+    """Serialize the least-privilege Condition block for one ServiceAccount.
+
+    The keys name the OIDC provider from the role's own trust policy. When no grant
+    names one they fall back to placeholders, never to a bare host.
+    """
+    providers = [
+        provider
         for _, statement in grants
         for principal in _federated_principals(statement)
-        if (host := _eks_oidc_host(principal))
+        if (provider := _eks_oidc_provider(principal))
     ]
-    host = hosts[0] if hosts else "oidc.eks.<region>.amazonaws.com"
+    provider = providers[0] if providers else _PLACEHOLDER_OIDC_PROVIDER
     return json.dumps(
         {
             "StringEquals": {
-                f"{host}:sub": f"{_SERVICE_ACCOUNT_SUBJECT_PREFIX}{namespace}:{name}",
-                f"{host}:aud": _STS_AUDIENCE,
+                f"{provider}:sub": f"{_SERVICE_ACCOUNT_SUBJECT_PREFIX}{namespace}:{name}",
+                f"{provider}:aud": _STS_AUDIENCE,
             }
         }
     )

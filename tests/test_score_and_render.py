@@ -118,9 +118,8 @@ def test_render_json_structure() -> None:
 
 def test_render_html_keeps_long_finding_detail_intact() -> None:
     detail = (
-        'Use {"StringEquals": {"oidc.eks.us-east-1.amazonaws.com:aud": "sts.amazonaws.com"}}'
-        + " "
-        + "x" * 340
+        'Use {"StringEquals": {"oidc.eks.us-east-1.amazonaws.com/'
+        'id/EXAMPLED539D46D319BCE2F3B14:aud": "sts.amazonaws.com"}}' + " " + "x" * 340
     )
     results = [Result("SEC-001", "CRITICAL", "prod/p1/c1", "FAIL", detail, "security")]
     doc = render_html(results, compute_score(results))

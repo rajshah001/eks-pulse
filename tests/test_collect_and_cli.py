@@ -242,9 +242,9 @@ EXPECTED_IRSA_STATUSES = {
     "serviceaccount/legacy/report-generator": "WARN",
 }
 CLUSTER_READER_REMEDIATION = (
-    '{"StringEquals": {"oidc.eks.us-east-1.amazonaws.com:sub": '
+    '{"StringEquals": {"oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D46D319BCE2F3B14:sub": '
     '"system:serviceaccount:legacy:cluster-reader", '
-    '"oidc.eks.us-east-1.amazonaws.com:aud": "sts.amazonaws.com"}}'
+    '"oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D46D319BCE2F3B14:aud": "sts.amazonaws.com"}}'
 )
 
 

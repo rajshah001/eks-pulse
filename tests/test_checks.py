@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from urllib.parse import quote
 
 import pytest
@@ -313,13 +314,21 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
 
 _ACCOUNT = "111122223333"
 _HOST = "oidc.eks.us-east-1.amazonaws.com"
-_PROVIDER = f"arn:aws:iam::{_ACCOUNT}:oidc-provider/{_HOST}/id/EXAMPLED539D46D319BCE2F3B14"
+# IAM scopes a web identity token's claims under the provider's full path, not its host.
+_PROVIDER = f"{_HOST}/id/EXAMPLED539D46D319BCE2F3B14"
+_PROVIDER_ARN = f"arn:aws:iam::{_ACCOUNT}:oidc-provider/{_PROVIDER}"
 _GITHUB_PROVIDER = f"arn:aws:iam::{_ACCOUNT}:oidc-provider/token.actions.githubusercontent.com"
 _EXACT_SUBJECT = "system:serviceaccount:payments:s3-reader"
 _EXPECTED_BLOCK = (
-    '{"StringEquals": {"oidc.eks.us-east-1.amazonaws.com:sub": '
+    '{"StringEquals": {"oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D46D319BCE2F3B14:sub": '
     '"system:serviceaccount:payments:s3-reader", '
-    '"oidc.eks.us-east-1.amazonaws.com:aud": "sts.amazonaws.com"}}'
+    '"oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D46D319BCE2F3B14:aud": "sts.amazonaws.com"}}'
+)
+_FALLBACK_PROVIDER = "oidc.eks.<region>.amazonaws.com/id/<oidc-id>"
+_FALLBACK_BLOCK = (
+    '{"StringEquals": {"oidc.eks.<region>.amazonaws.com/id/<oidc-id>:sub": '
+    '"system:serviceaccount:payments:s3-reader", '
+    '"oidc.eks.<region>.amazonaws.com/id/<oidc-id>:aud": "sts.amazonaws.com"}}'
 )
 
 
@@ -335,10 +344,13 @@ def _sa(
 def _grant(**overrides: object) -> dict:
     statement = {
         "Effect": "Allow",
-        "Principal": {"Federated": _PROVIDER},
+        "Principal": {"Federated": _PROVIDER_ARN},
         "Action": "sts:AssumeRoleWithWebIdentity",
         "Condition": {
-            "StringEquals": {_HOST + ":sub": _EXACT_SUBJECT, _HOST + ":aud": "sts.amazonaws.com"}
+            "StringEquals": {
+                _PROVIDER + ":sub": _EXACT_SUBJECT,
+                _PROVIDER + ":aud": "sts.amazonaws.com",
+            }
         },
     }
     statement.update(overrides)
@@ -378,15 +390,19 @@ def test_sec062_exact_sub_and_aud_pass() -> None:
 @pytest.mark.parametrize(
     "statement",
     [
-        _grant(Condition={_HOST + ":aud": "x"}),
-        _grant(Condition={"StringLike": {_HOST + ":sub": "system:serviceaccount:*:*"}}),
-        _grant(Condition={"StringLike": {_HOST + ":sub": "system:serviceaccount:*:s3-reader"}}),
+        _grant(Condition={_PROVIDER + ":aud": "x"}),
+        _grant(Condition={"StringLike": {_PROVIDER + ":sub": "system:serviceaccount:*:*"}}),
+        _grant(Condition={"StringLike": {_PROVIDER + ":sub": "system:serviceaccount:*:s3-reader"}}),
         _grant(
-            Condition={"StringLike": {_HOST + ":sub": "system:serviceaccount:payment?:s3-reader"}}
+            Condition={
+                "StringLike": {_PROVIDER + ":sub": "system:serviceaccount:payment?:s3-reader"}
+            }
         ),
-        _grant(Condition={"StringLike": {_HOST + ":sub": "system:serviceaccount:*"}}),
-        _grant(Condition={"StringLike": {_HOST + ":sub": "*"}}),
-        _grant(Condition={"StringNotEquals": {_HOST + ":sub": "system:serviceaccount:prod:root"}}),
+        _grant(Condition={"StringLike": {_PROVIDER + ":sub": "system:serviceaccount:*"}}),
+        _grant(Condition={"StringLike": {_PROVIDER + ":sub": "*"}}),
+        _grant(
+            Condition={"StringNotEquals": {_PROVIDER + ":sub": "system:serviceaccount:prod:root"}}
+        ),
     ],
     ids=[
         "aud-only",
@@ -405,29 +421,90 @@ def test_sec062_unscoped_or_cluster_wide_subject_fails(statement: dict) -> None:
     assert _EXPECTED_BLOCK in result.detail
 
 
+@pytest.mark.parametrize(
+    "provider",
+    [
+        _PROVIDER,
+        "oidc.eks.cn-north-1.amazonaws.com.cn/id/ABCDEF0123456789ABCDEF0123456789",
+    ],
+    ids=["aws-partition", "aws-cn-partition"],
+)
+def test_sec062_remediation_keys_carry_the_full_oidc_provider_path(provider: str) -> None:
+    wide = _grant(
+        Principal={"Federated": f"arn:aws:iam::{_ACCOUNT}:oidc-provider/{provider}"},
+        Condition={"StringLike": {provider + ":sub": "system:serviceaccount:*:*"}},
+    )
+    result = _evaluate(_sa(), _role("s3-reader", wide))
+    assert result.status == "FAIL"
+    # The host alone would never match a token issued by a provider that has a path.
+    assert (
+        f'"{provider}:sub": "system:serviceaccount:payments:s3-reader", '
+        f'"{provider}:aud": "sts.amazonaws.com"'
+    ) in result.detail
+
+
 def test_sec062_wildcard_federated_principal_without_conditions_fails() -> None:
     unscoped = _evaluate(
         _sa(), _role("s3-reader", _grant(Principal={"Federated": "*"}, Condition={}))
     )
     assert unscoped.status == "FAIL"
-    # No EKS provider ARN exists to name, so the expected block carries a placeholder host.
-    assert '"oidc.eks.<region>.amazonaws.com:sub": "system:serviceaccount:payments:s3-reader"' in (
-        unscoped.detail
+    # No provider ARN exists to name, so the keys carry a placeholder provider path.
+    assert _FALLBACK_BLOCK in unscoped.detail
+
+
+@pytest.mark.parametrize(
+    "federated",
+    [
+        f"arn:aws:iam::{_ACCOUNT}:oidc-provider/{_HOST}",
+        f"{_PROVIDER_ARN}[/]",
+        f"{_PROVIDER_ARN}\x1b[31m",
+        f"{_PROVIDER_ARN}\n/evil",
+        [
+            "*",
+            f"arn:aws:iam::{_ACCOUNT}:oidc-provider/{_HOST}.evil.example/id/ABCDEF0123456789",
+        ],
+    ],
+    ids=["host-only", "terminal-markup", "ansi-escape", "truncated-path", "wildcard-look-alike"],
+)
+def test_sec062_untrustworthy_provider_path_falls_back_to_placeholder(federated: object) -> None:
+    wide = _grant(
+        Principal={"Federated": federated},
+        Condition={"StringLike": {_PROVIDER + ":sub": "system:serviceaccount:*:*"}},
     )
+    result = _evaluate(_sa(), _role("s3-reader", wide))
+    assert result.status == "FAIL"
+    assert _FALLBACK_BLOCK in result.detail
+    # Nothing from the principal reaches the suggested condition keys.
+    assert re.findall(r'"(oidc\.eks\.[^"]*)": ', result.detail) == [
+        _FALLBACK_PROVIDER + ":sub",
+        _FALLBACK_PROVIDER + ":aud",
+    ]
+    assert "\x1b" not in result.detail and "[" not in result.detail
+
+
+def test_sec062_named_provider_wins_over_a_wildcard_principal() -> None:
+    mixed = _grant(
+        Principal={"Federated": ["*", _PROVIDER_ARN]}, Condition={_PROVIDER + ":aud": "x"}
+    )
+    result = _evaluate(_sa(), _role("s3-reader", mixed))
+    assert result.status == "FAIL"
+    assert _EXPECTED_BLOCK in result.detail
 
 
 def test_sec062_namespace_wildcard_missing_aud_and_literal_star_warn() -> None:
     cases = [
-        _grant(Condition={"StringLike": {_HOST + ":sub": "system:serviceaccount:payments:*"}}),
-        _grant(Condition={"StringLike": {_HOST + ":sub": "system:serviceaccount:payments:s3-*"}}),
-        _grant(Condition={"StringEquals": {_HOST + ":sub": _EXACT_SUBJECT}}),
+        _grant(Condition={"StringLike": {_PROVIDER + ":sub": "system:serviceaccount:payments:*"}}),
+        _grant(
+            Condition={"StringLike": {_PROVIDER + ":sub": "system:serviceaccount:payments:s3-*"}}
+        ),
+        _grant(Condition={"StringEquals": {_PROVIDER + ":sub": _EXACT_SUBJECT}}),
         _grant(
             Condition={
-                "StringEquals": {_HOST + ":sub": _EXACT_SUBJECT},
-                "StringLike": {_HOST + ":aud": "*"},
+                "StringEquals": {_PROVIDER + ":sub": _EXACT_SUBJECT},
+                "StringLike": {_PROVIDER + ":aud": "*"},
             }
         ),
-        _grant(Condition={"StringEquals": {_HOST + ":sub": "system:serviceaccount:*:*"}}),
+        _grant(Condition={"StringEquals": {_PROVIDER + ":sub": "system:serviceaccount:*:*"}}),
     ]
     for statement in cases:
         result = _evaluate(_sa(), _role("s3-reader", statement))
@@ -439,12 +516,12 @@ def test_sec062_namespace_wildcard_missing_aud_and_literal_star_warn() -> None:
 
 
 def test_sec062_weakest_statement_decides_and_is_identified() -> None:
-    weak_aud = _grant(Condition={"StringEquals": {_HOST + ":sub": _EXACT_SUBJECT}})
+    weak_aud = _grant(Condition={"StringEquals": {_PROVIDER + ":sub": _EXACT_SUBJECT}})
     result = _evaluate(_sa(), _role("s3-reader", _grant(), weak_aud))
     assert result.status == "WARN"
     assert "statement 2" in result.detail
 
-    wide = _grant(Condition={"StringLike": {_HOST + ":sub": "system:serviceaccount:*:*"}})
+    wide = _grant(Condition={"StringLike": {_PROVIDER + ":sub": "system:serviceaccount:*:*"}})
     result = _evaluate(_sa(), _role("s3-reader", weak_aud, _grant(), wide))
     assert result.status == "FAIL"
     assert "statement 3" in result.detail
@@ -549,17 +626,19 @@ def test_sec062_action_patterns_and_multi_valued_conditions() -> None:
             _sa(),
             _role(
                 "s3-reader",
-                _grant(Action="sts:*", Condition={"StringEquals": {_HOST + ":aud": "x"}}),
+                _grant(Action="sts:*", Condition={"StringEquals": {_PROVIDER + ":aud": "x"}}),
             ),
         ).status
         == "FAIL"
     )
 
     subjects = [_EXACT_SUBJECT, "system:serviceaccount:audit:ledger"]
-    both_exact = {"StringEquals": {_HOST + ":sub": subjects, _HOST + ":aud": "sts.amazonaws.com"}}
+    both_exact = {
+        "StringEquals": {_PROVIDER + ":sub": subjects, _PROVIDER + ":aud": "sts.amazonaws.com"}
+    }
     assert _evaluate(_sa(), _role("s3-reader", _grant(Condition=both_exact))).status == "PASS"
 
-    one_wide = {"StringLike": {_HOST + ":sub": [_EXACT_SUBJECT, "system:serviceaccount:*:*"]}}
+    one_wide = {"StringLike": {_PROVIDER + ":sub": [_EXACT_SUBJECT, "system:serviceaccount:*:*"]}}
     result = _evaluate(_sa(), _role("s3-reader", _grant(Condition=one_wide)))
     assert result.status == "FAIL"
     assert "system:serviceaccount:*:*" in result.detail
@@ -567,8 +646,8 @@ def test_sec062_action_patterns_and_multi_valued_conditions() -> None:
     # A wildcard that cannot match a Kubernetes subject is not an IRSA exposure.
     other_provider = {
         "StringLike": {
-            _HOST + ":sub": [_EXACT_SUBJECT, "repo:org/repo:*"],
-            _HOST + ":aud": "sts.amazonaws.com",
+            _PROVIDER + ":sub": [_EXACT_SUBJECT, "repo:org/repo:*"],
+            _PROVIDER + ":aud": "sts.amazonaws.com",
         }
     }
     assert _evaluate(_sa(), _role("s3-reader", _grant(Condition=other_provider))).status == "PASS"
@@ -583,7 +662,7 @@ def test_sec062_action_patterns_and_multi_valued_conditions() -> None:
 def test_sec062_untrusted_policy_text_cannot_inject_terminal_markup() -> None:
     hostile = "system:serviceaccount:\x1b[31m[/]*\x1b[0m:s3-reader"
     result = _evaluate(
-        _sa(), _role("s3-reader", _grant(Condition={"StringLike": {_HOST + ":sub": hostile}}))
+        _sa(), _role("s3-reader", _grant(Condition={"StringLike": {_PROVIDER + ":sub": hostile}}))
     )
     assert result.status == "FAIL"
     assert "\x1b" not in result.detail
@@ -598,7 +677,7 @@ def test_sec062_malformed_policy_and_role_shapes_never_raise() -> None:
         {"Effect": "Allow", "Action": None, "Principal": None},
         _grant(Principal={"Federated": [None, 1]}, Action=[None, 1], Condition=None),
         _grant(Principal={"Federated": "*"}, Condition={"StringLike": None}),
-        _grant(Condition={"StringLike": {_HOST + ":sub": [None, 1, {"a": 2}]}}),
+        _grant(Condition={"StringLike": {_PROVIDER + ":sub": [None, 1, {"a": 2}]}}),
         _grant(Condition={"StringEquals": {None: "x"}}),
         _grant(Action=None, Condition="not a mapping"),
     ]

@@ -162,10 +162,12 @@ Actual output from running that command (one of the two `FAIL` results; `SEC-062
   "severity": "HIGH",
   "resource": "serviceaccount/legacy/cluster-reader",
   "status": "FAIL",
-  "detail": "IRSA role \"any-service-account\": \":sub\" StringLike \"system:serviceaccount:*:*\" matches any service account in the cluster; has no exact \":aud\" condition such as \"sts.amazonaws.com\". Use {\"StringEquals\": {\"oidc.eks.us-east-1.amazonaws.com:sub\": \"system:serviceaccount:legacy:cluster-reader\", \"oidc.eks.us-east-1.amazonaws.com:aud\": \"sts.amazonaws.com\"}}",
+  "detail": "IRSA role \"any-service-account\": \":sub\" StringLike \"system:serviceaccount:*:*\" matches any service account in the cluster; has no exact \":aud\" condition such as \"sts.amazonaws.com\". Use {\"StringEquals\": {\"oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D46D319BCE2F3B14:sub\": \"system:serviceaccount:legacy:cluster-reader\", \"oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D46D319BCE2F3B14:aud\": \"sts.amazonaws.com\"}}",
   "category": "security"
 }
 ```
+
+The `Use {...}` value is the least-privilege `Condition` for that ServiceAccount. Its keys name the OIDC provider from the role's own trust policy, because IAM evaluates a web identity token's `:sub` and `:aud` claims under the provider's full path (`oidc.eks.<region>.amazonaws.com/id/<id>`), not under the hostname alone. When the trust policy names no usable provider (for example, a wildcard `Federated` principal), the keys hold `<region>` and `<oidc-id>` placeholders; replace them with the `Federated` principal path of a working IRSA role for the same cluster.
 
 
 ## Limits
