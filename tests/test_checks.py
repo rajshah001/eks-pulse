@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import json
+from urllib.parse import quote
+
+import pytest
+
 from eks_pulse.checks import (
     check_allow_privilege_escalation,
     check_cluster_admin_bindings,
     check_default_service_account,
     check_host_namespaces,
+    check_irsa_trust_policies,
     check_namespace_pod_security,
     check_privileged_containers,
     check_resource_limits,
@@ -301,3 +307,322 @@ def test_sec008_cluster_admin_bindings_both_outcomes() -> None:
     assert by_res["clusterrolebinding/dev-admin-bad"].status == "FAIL"
     assert by_res["clusterrolebinding/dev-admin-bad"].severity == "CRITICAL"
     assert by_res["clusterrolebinding/custom-masters-bad"].status == "FAIL"
+
+
+# --- SEC-062: IRSA trust policy scoping ---
+
+_ACCOUNT = "111122223333"
+_HOST = "oidc.eks.us-east-1.amazonaws.com"
+_PROVIDER = f"arn:aws:iam::{_ACCOUNT}:oidc-provider/{_HOST}/id/EXAMPLED539D46D319BCE2F3B14"
+_GITHUB_PROVIDER = f"arn:aws:iam::{_ACCOUNT}:oidc-provider/token.actions.githubusercontent.com"
+_EXACT_SUBJECT = "system:serviceaccount:payments:s3-reader"
+_EXPECTED_BLOCK = (
+    '{"StringEquals": {"oidc.eks.us-east-1.amazonaws.com:sub": '
+    '"system:serviceaccount:payments:s3-reader", '
+    '"oidc.eks.us-east-1.amazonaws.com:aud": "sts.amazonaws.com"}}'
+)
+
+
+def _sa(
+    name: str = "s3-reader",
+    namespace: str = "payments",
+    role_arn: str | None = f"arn:aws:iam::{_ACCOUNT}:role/s3-reader",
+) -> dict:
+    annotations = {} if role_arn is None else {"eks.amazonaws.com/role-arn": role_arn}
+    return {"metadata": {"name": name, "namespace": namespace, "annotations": annotations}}
+
+
+def _grant(**overrides: object) -> dict:
+    statement = {
+        "Effect": "Allow",
+        "Principal": {"Federated": _PROVIDER},
+        "Action": "sts:AssumeRoleWithWebIdentity",
+        "Condition": {
+            "StringEquals": {_HOST + ":sub": _EXACT_SUBJECT, _HOST + ":aud": "sts.amazonaws.com"}
+        },
+    }
+    statement.update(overrides)
+    return statement
+
+
+def _condition(operator: str, values: dict) -> dict:
+    return {"Condition": {operator: values}}
+
+
+def _role(name: str, *statements: dict, document: object | None = None) -> dict:
+    if document is None:
+        document = {"Version": "2012-10-17", "Statement": list(statements)}
+    return {
+        "RoleName": name,
+        "Arn": f"arn:aws:iam::{_ACCOUNT}:role/{name}",
+        "AssumeRolePolicyDocument": document,
+    }
+
+
+def _evaluate(sa: dict, *roles: dict | None) -> object:
+    iam_roles = None if roles == (None,) else [r for r in roles if r is not None]
+    results = check_irsa_trust_policies([sa], iam_roles)
+    assert len(results) == 1
+    return results[0]
+
+
+def test_sec062_exact_sub_and_aud_pass() -> None:
+    result = _evaluate(_sa(), _role("s3-reader", _grant()))
+    assert result.check_id == "SEC-062"
+    assert result.severity == "HIGH"
+    assert result.category == "security"
+    assert result.resource == "serviceaccount/payments/s3-reader"
+    assert result.status == "PASS"
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        _grant(Condition={_HOST + ":aud": "x"}),
+        _grant(Condition={"StringLike": {_HOST + ":sub": "system:serviceaccount:*:*"}}),
+        _grant(Condition={"StringLike": {_HOST + ":sub": "system:serviceaccount:*:s3-reader"}}),
+        _grant(
+            Condition={"StringLike": {_HOST + ":sub": "system:serviceaccount:payment?:s3-reader"}}
+        ),
+        _grant(Condition={"StringLike": {_HOST + ":sub": "system:serviceaccount:*"}}),
+        _grant(Condition={"StringLike": {_HOST + ":sub": "*"}}),
+        _grant(Condition={"StringNotEquals": {_HOST + ":sub": "system:serviceaccount:prod:root"}}),
+    ],
+    ids=[
+        "aud-only",
+        "star-both",
+        "star-namespace",
+        "question-namespace",
+        "prefix-star",
+        "bare-star",
+        "not-equals-sub",
+    ],
+)
+def test_sec062_unscoped_or_cluster_wide_subject_fails(statement: dict) -> None:
+    result = _evaluate(_sa(), _role("s3-reader", statement))
+    assert result.status == "FAIL"
+    assert 'role "s3-reader"' in result.detail
+    assert _EXPECTED_BLOCK in result.detail
+
+
+def test_sec062_wildcard_federated_principal_without_conditions_fails() -> None:
+    unscoped = _evaluate(
+        _sa(), _role("s3-reader", _grant(Principal={"Federated": "*"}, Condition={}))
+    )
+    assert unscoped.status == "FAIL"
+    # No EKS provider ARN exists to name, so the expected block carries a placeholder host.
+    assert '"oidc.eks.<region>.amazonaws.com:sub": "system:serviceaccount:payments:s3-reader"' in (
+        unscoped.detail
+    )
+
+
+def test_sec062_namespace_wildcard_missing_aud_and_literal_star_warn() -> None:
+    cases = [
+        _grant(Condition={"StringLike": {_HOST + ":sub": "system:serviceaccount:payments:*"}}),
+        _grant(Condition={"StringLike": {_HOST + ":sub": "system:serviceaccount:payments:s3-*"}}),
+        _grant(Condition={"StringEquals": {_HOST + ":sub": _EXACT_SUBJECT}}),
+        _grant(
+            Condition={
+                "StringEquals": {_HOST + ":sub": _EXACT_SUBJECT},
+                "StringLike": {_HOST + ":aud": "*"},
+            }
+        ),
+        _grant(Condition={"StringEquals": {_HOST + ":sub": "system:serviceaccount:*:*"}}),
+    ]
+    for statement in cases:
+        result = _evaluate(_sa(), _role("s3-reader", statement))
+        assert result.status == "WARN", result.detail
+        assert _EXPECTED_BLOCK in result.detail
+
+    namespace_case = _evaluate(_sa(), _role("s3-reader", cases[0]))
+    assert 'namespace "payments"' in namespace_case.detail
+
+
+def test_sec062_weakest_statement_decides_and_is_identified() -> None:
+    weak_aud = _grant(Condition={"StringEquals": {_HOST + ":sub": _EXACT_SUBJECT}})
+    result = _evaluate(_sa(), _role("s3-reader", _grant(), weak_aud))
+    assert result.status == "WARN"
+    assert "statement 2" in result.detail
+
+    wide = _grant(Condition={"StringLike": {_HOST + ":sub": "system:serviceaccount:*:*"}})
+    result = _evaluate(_sa(), _role("s3-reader", weak_aud, _grant(), wide))
+    assert result.status == "FAIL"
+    assert "statement 3" in result.detail
+    assert "statement 2" not in result.detail
+
+
+def test_sec062_non_irsa_service_accounts_and_roles_produce_no_result() -> None:
+    service_accounts = [
+        _sa("plain", role_arn=None),
+        _sa("empty-annotation", role_arn=None),
+        {"metadata": {"name": "blank", "annotations": {"eks.amazonaws.com/role-arn": "   "}}},
+        {"metadata": {"name": "blank", "annotations": {"eks.amazonaws.com/role-arn": 123}}},
+        _sa("ec2", role_arn=f"arn:aws:iam::{_ACCOUNT}:role/ec2-instance-role"),
+        _sa("github", role_arn=f"arn:aws:iam::{_ACCOUNT}:role/github-oidc"),
+        _sa("cross-account", role_arn=f"arn:aws:iam::{_ACCOUNT}:role/other-account"),
+        _sa("assume-role", role_arn=f"arn:aws:iam::{_ACCOUNT}:role/assume-role"),
+    ]
+    iam_roles = [
+        _role(
+            "ec2-instance-role",
+            {
+                "Effect": "Allow",
+                "Principal": {"Service": "ec2.amazonaws.com"},
+                "Action": "sts:AssumeRole",
+            },
+        ),
+        _role(
+            "github-oidc",
+            _grant(
+                Principal={"Federated": _GITHUB_PROVIDER},
+                Condition={
+                    "StringLike": {"token.actions.githubusercontent.com:sub": "repo:org/repo:*"}
+                },
+            ),
+        ),
+        _role(
+            "other-account",
+            {
+                "Effect": "Allow",
+                "Principal": {"AWS": "arn:aws:iam::444455556666:root"},
+                "Action": "sts:AssumeRole",
+            },
+        ),
+        _role(
+            "assume-role",
+            _grant(Action="sts:AssumeRole"),
+        ),
+    ]
+    assert check_irsa_trust_policies(service_accounts, iam_roles) == []
+
+
+def test_sec062_unverifiable_trust_policy_warns_with_export_command() -> None:
+    sa = _sa("app", role_arn=f"arn:aws:iam::{_ACCOUNT}:role/team-irsa/app-role")
+
+    missing_file = _evaluate(sa, None)
+    assert missing_file.status == "WARN"
+    assert "iam_roles.json" in missing_file.detail
+    assert "aws iam get-role --role-name app-role --output json" in missing_file.detail
+
+    missing_role = _evaluate(sa, _role("unrelated", _grant()))
+    assert missing_role.status == "WARN"
+    assert "aws iam get-role --role-name app-role --output json" in missing_role.detail
+
+    truncated = quote(json.dumps(_role("x", _grant())["AssumeRolePolicyDocument"]), safe="")[:60]
+    undecodable = _evaluate(
+        sa,
+        {
+            "Arn": f"arn:aws:iam::{_ACCOUNT}:role/team-irsa/app-role",
+            "RoleName": "app-role",
+            "AssumeRolePolicyDocument": truncated,
+        },
+    )
+    assert undecodable.status == "WARN"
+    assert "aws iam get-role --role-name app-role --output json" in undecodable.detail
+
+    no_document = _evaluate(
+        sa, {"Arn": sa["metadata"]["annotations"]["eks.amazonaws.com/role-arn"]}
+    )
+    assert no_document.status == "WARN"
+
+
+@pytest.mark.parametrize("shape", ["object", "json-string", "url-encoded"])
+def test_sec062_accepts_object_string_and_url_encoded_policy_documents(shape: str) -> None:
+    document = {"Version": "2012-10-17", "Statement": [_grant()]}
+    if shape == "json-string":
+        document = json.dumps(document)
+    elif shape == "url-encoded":
+        document = quote(json.dumps(document), safe="")
+    assert _evaluate(_sa(), _role("s3-reader", document=document)).status == "PASS"
+
+
+def test_sec062_action_patterns_and_multi_valued_conditions() -> None:
+    assert _evaluate(_sa(), _role("s3-reader", _grant(Action="sts:*"))).status == "PASS"
+    assert (
+        _evaluate(
+            _sa(), _role("s3-reader", _grant(Action=["sts:GetCallerIdentity", "sts:Assume*"]))
+        ).status
+        == "PASS"
+    )
+    assert (
+        _evaluate(
+            _sa(),
+            _role(
+                "s3-reader",
+                _grant(Action="sts:*", Condition={"StringEquals": {_HOST + ":aud": "x"}}),
+            ),
+        ).status
+        == "FAIL"
+    )
+
+    subjects = [_EXACT_SUBJECT, "system:serviceaccount:audit:ledger"]
+    both_exact = {"StringEquals": {_HOST + ":sub": subjects, _HOST + ":aud": "sts.amazonaws.com"}}
+    assert _evaluate(_sa(), _role("s3-reader", _grant(Condition=both_exact))).status == "PASS"
+
+    one_wide = {"StringLike": {_HOST + ":sub": [_EXACT_SUBJECT, "system:serviceaccount:*:*"]}}
+    result = _evaluate(_sa(), _role("s3-reader", _grant(Condition=one_wide)))
+    assert result.status == "FAIL"
+    assert "system:serviceaccount:*:*" in result.detail
+
+    # A wildcard that cannot match a Kubernetes subject is not an IRSA exposure.
+    other_provider = {
+        "StringLike": {
+            _HOST + ":sub": [_EXACT_SUBJECT, "repo:org/repo:*"],
+            _HOST + ":aud": "sts.amazonaws.com",
+        }
+    }
+    assert _evaluate(_sa(), _role("s3-reader", _grant(Condition=other_provider))).status == "PASS"
+
+    single_statement_object = {"Version": "2012-10-17", "Statement": _grant()}
+    # A wildcard Federated principal is still scoped when sub and aud are pinned exactly.
+    assert _evaluate(_sa(), _role("s3-reader", document=single_statement_object)).status == "PASS"
+    wildcard_principal = _grant(Principal={"Federated": "*"})
+    assert _evaluate(_sa(), _role("s3-reader", wildcard_principal)).status == "PASS"
+
+
+def test_sec062_untrusted_policy_text_cannot_inject_terminal_markup() -> None:
+    hostile = "system:serviceaccount:\x1b[31m[/]*\x1b[0m:s3-reader"
+    result = _evaluate(
+        _sa(), _role("s3-reader", _grant(Condition={"StringLike": {_HOST + ":sub": hostile}}))
+    )
+    assert result.status == "FAIL"
+    assert "\x1b" not in result.detail
+    assert "[/]" not in result.detail
+    assert "(/)" in result.detail
+    assert _EXPECTED_BLOCK in result.detail
+
+
+def test_sec062_malformed_policy_and_role_shapes_never_raise() -> None:
+    service_accounts = [_sa(), _sa("plain", role_arn=None), {"metadata": None}, {"metadata": {}}]
+    statements = [
+        {"Effect": "Allow", "Action": None, "Principal": None},
+        _grant(Principal={"Federated": [None, 1]}, Action=[None, 1], Condition=None),
+        _grant(Principal={"Federated": "*"}, Condition={"StringLike": None}),
+        _grant(Condition={"StringLike": {_HOST + ":sub": [None, 1, {"a": 2}]}}),
+        _grant(Condition={"StringEquals": {None: "x"}}),
+        _grant(Action=None, Condition="not a mapping"),
+    ]
+    documents = [
+        None,
+        {"Statement": None},
+        {"Statement": [None, 1]},
+        *({"Statement": [statement]} for statement in statements),
+        {"Statement": statements},
+    ]
+    roles = [None, {}, {"Arn": 1}] + [
+        {
+            "Arn": f"arn:aws:iam::{_ACCOUNT}:role/s3-reader",
+            "RoleName": None,
+            "AssumeRolePolicyDocument": document,
+        }
+        for document in documents
+    ]
+
+    evaluated = 0
+    for role in roles:
+        results = check_irsa_trust_policies(service_accounts, [role])
+        evaluated += len(results)
+        assert all(r.check_id == "SEC-062" and "[" not in r.detail for r in results)
+    # Three role records cannot be resolved (WARN) and four malformed web identity grants are
+    # still evaluated and reported (FAIL) instead of being skipped or raising.
+    assert evaluated == 8

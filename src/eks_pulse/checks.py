@@ -1,13 +1,15 @@
-"""Pure Kubernetes security posture checks and name-sanitizing helpers."""
+"""Pure Kubernetes and IRSA security posture checks and name-sanitizing helpers."""
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Literal
+from urllib.parse import unquote
 
-from eks_pulse.collect import ClusterSnapshot
+from eks_pulse.collect import IAM_ROLES_FILENAME, ClusterSnapshot
 
 Severity = Literal["CRITICAL", "HIGH", "MEDIUM", "LOW"]
 Status = Literal["PASS", "FAIL", "WARN"]
@@ -22,6 +24,17 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _SYSTEM_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease"})
 _ENFORCE_LABEL = "pod-security.kubernetes.io/enforce"
 _VALID_SAFE_PSA_LEVELS = frozenset({"baseline", "restricted"})
+
+_IRSA_ROLE_ARN_ANNOTATION = "eks.amazonaws.com/role-arn"
+_STS_AUDIENCE = "sts.amazonaws.com"
+_SERVICE_ACCOUNT_SUBJECT_PREFIX = "system:serviceaccount:"
+_SCOPING_OPERATORS = frozenset({"StringEquals", "StringLike"})
+
+_EKS_OIDC_HOST_RE = re.compile(r"^oidc\.eks\.[a-z0-9-]+\.amazonaws\.com(?:\.cn)?$")
+_FEDERATED_ARN_RE = re.compile(r"^arn:[^:]*:iam::[^:]*:oidc-provider/([^/]+)")
+_ROLE_ARN_RE = re.compile(r"^arn:[^:]*:iam::[^:]*:role/(?:.*/)?([^/]+)$")
+_SERVICE_ACCOUNT_SUBJECT_RE = re.compile(r"^system:serviceaccount:([^:]*):(.*)")
+_WILDCARD_SPLIT_RE = re.compile(r"[*?]")
 
 
 @dataclass(frozen=True)
@@ -56,6 +69,11 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "security",
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
+    ),
+    "SEC-062": (
+        "security",
+        "HIGH",
+        "IRSA role trust policy lacks a scoped :sub or :aud condition or allows a wildcard subject",
     ),
     "FIN-001": (
         "finops",
@@ -556,6 +574,267 @@ def check_cluster_admin_bindings(
     return results
 
 
+def _policy_text(value: Any, max_len: int = 96) -> str:
+    """Sanitize untrusted policy text for a detail string without terminal markup."""
+    return sanitize_text(value, max_len=max_len).replace("[", "(").replace("]", ")")
+
+
+def _parse_trust_policy(raw: Any) -> dict[str, Any] | None:
+    """Decode a trust policy supplied as an object, a JSON string, or URL-encoded JSON."""
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    for text in (raw, unquote(raw)):
+        try:
+            policy = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(policy, dict):
+            return policy
+    return None
+
+
+def _federated_principals(statement: dict[str, Any]) -> list[str]:
+    principal = statement.get("Principal")
+    if isinstance(principal, str):
+        return [principal]
+    federated = _as_dict(principal).get("Federated")
+    if isinstance(federated, str):
+        return [federated]
+    return [item for item in _as_list(federated) if isinstance(item, str)]
+
+
+def _eks_oidc_host(principal: str) -> str | None:
+    match = _FEDERATED_ARN_RE.match(principal)
+    if match and _EKS_OIDC_HOST_RE.fullmatch(match.group(1)):
+        return match.group(1)
+    return None
+
+
+def _is_web_identity_action(action: Any) -> bool:
+    names = [action] if isinstance(action, str) else _as_list(action)
+    for name in names:
+        if not isinstance(name, str):
+            continue
+        pattern = "".join(
+            ".*" if char == "*" else "." if char == "?" else re.escape(char)
+            for char in name.strip().lower()
+        )
+        if re.fullmatch(pattern, "sts:assumerolewithwebidentity"):
+            return True
+    return False
+
+
+def _is_web_identity_grant(statement: dict[str, Any]) -> bool:
+    """Return True when a statement lets EKS web identities call AssumeRoleWithWebIdentity."""
+    if statement.get("Effect") != "Allow" or not _is_web_identity_action(statement.get("Action")):
+        return False
+    return any(
+        _WILDCARD_SPLIT_RE.search(principal) is not None or _eks_oidc_host(principal) is not None
+        for principal in _federated_principals(statement)
+    )
+
+
+def _web_identity_grants(policy: dict[str, Any]) -> list[tuple[int, dict[str, Any]]]:
+    """Return (1-based statement number, statement) for each EKS web identity grant."""
+    statements = policy.get("Statement")
+    if isinstance(statements, dict):
+        statements = [statements]
+    return [
+        (number, statement)
+        for number, statement in enumerate(_as_list(statements), start=1)
+        if isinstance(statement, dict) and _is_web_identity_grant(statement)
+    ]
+
+
+def _scoping_values(statement: dict[str, Any], claim: str) -> list[tuple[str, str]]:
+    """Return (operator, value) pairs for StringEquals/StringLike keys naming an OIDC claim."""
+    pairs: list[tuple[str, str]] = []
+    for operator, block in _as_dict(statement.get("Condition")).items():
+        if operator not in _SCOPING_OPERATORS:
+            continue
+        for key, raw in _as_dict(block).items():
+            if isinstance(key, str) and key.endswith(f":{claim}"):
+                values = [raw] if isinstance(raw, str) else _as_list(raw)
+                pairs.extend((operator, value) for value in values if isinstance(value, str))
+    return pairs
+
+
+def _subject_scope(operator: str, value: str) -> tuple[str, str | None]:
+    """Classify a ``:sub`` value as exact, literal_wildcard, namespace, or cluster scope."""
+    if not _WILDCARD_SPLIT_RE.search(value):
+        return "exact", None
+    if operator == "StringEquals":
+        return "literal_wildcard", None
+
+    match = _SERVICE_ACCOUNT_SUBJECT_RE.match(value)
+    if match is None:
+        # Without a "<namespace>:<name>" tail the wildcard still reaches every service
+        # account as long as the literal head stays inside the subject prefix.
+        head = _WILDCARD_SPLIT_RE.split(value, maxsplit=1)[0]
+        prefix = _SERVICE_ACCOUNT_SUBJECT_PREFIX
+        reaches_subjects = prefix.startswith(head) or (
+            head.startswith(prefix) and ":" not in head.removeprefix(prefix)
+        )
+        return ("cluster" if reaches_subjects else "exact"), None
+
+    namespace, _ = match.groups()
+    if _WILDCARD_SPLIT_RE.search(namespace):
+        return "cluster", None
+    return "namespace", namespace
+
+
+def _assess_web_identity_grant(statement: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Return (failures, warnings) for one statement granting sts:AssumeRoleWithWebIdentity."""
+    failures: list[str] = []
+    warnings: list[str] = []
+
+    subjects = _scoping_values(statement, "sub")
+    if not subjects:
+        failures.append(
+            'has no ":sub" StringEquals/StringLike condition, '
+            "so any service account in the cluster can assume it"
+        )
+    for operator, value in subjects:
+        scope, namespace = _subject_scope(operator, value)
+        quoted = f'{operator} "{_policy_text(value)}"'
+        if scope == "cluster":
+            failures.append(f'":sub" {quoted} matches any service account in the cluster')
+        elif scope == "namespace":
+            warnings.append(
+                f'":sub" {quoted} matches multiple service accounts '
+                f'in namespace "{_policy_text(namespace)}"'
+            )
+        elif scope == "literal_wildcard":
+            warnings.append(f'":sub" {quoted} is a literal that matches no service account')
+
+    audiences = [value for _, value in _scoping_values(statement, "aud")]
+    if not any(_WILDCARD_SPLIT_RE.search(value) is None for value in audiences):
+        warnings.append(f'has no exact ":aud" condition such as "{_STS_AUDIENCE}"')
+    return failures, warnings
+
+
+def _expected_condition(
+    grants: list[tuple[int, dict[str, Any]]],
+    namespace: str,
+    name: str,
+) -> str:
+    """Serialize the least-privilege Condition block for one ServiceAccount."""
+    hosts = [
+        host
+        for _, statement in grants
+        for principal in _federated_principals(statement)
+        if (host := _eks_oidc_host(principal))
+    ]
+    host = hosts[0] if hosts else "oidc.eks.<region>.amazonaws.com"
+    return json.dumps(
+        {
+            "StringEquals": {
+                f"{host}:sub": f"{_SERVICE_ACCOUNT_SUBJECT_PREFIX}{namespace}:{name}",
+                f"{host}:aud": _STS_AUDIENCE,
+            }
+        }
+    )
+
+
+def check_irsa_trust_policies(
+    service_accounts: list[dict[str, Any]],
+    iam_roles: list[dict[str, Any]] | None,
+) -> list[Result]:
+    """SEC-062: Flag IRSA ServiceAccounts whose IAM role trust policy is not tightly scoped.
+
+    ServiceAccounts without an ``eks.amazonaws.com/role-arn`` annotation, and annotated
+    ServiceAccounts whose role never grants ``sts:AssumeRoleWithWebIdentity`` to an EKS
+    OIDC provider, produce no result. A trust policy that cannot be read is WARN, not PASS.
+    """
+    roles_by_arn: dict[str, dict[str, Any]] = {}
+    for role in iam_roles or []:
+        arn = _as_dict(role).get("Arn")
+        if isinstance(arn, str) and arn.strip():
+            roles_by_arn.setdefault(arn.strip(), _as_dict(role))
+
+    results: list[Result] = []
+    for service_account in service_accounts:
+        meta = _as_dict(service_account.get("metadata"))
+        raw_arn = _as_dict(meta.get("annotations")).get(_IRSA_ROLE_ARN_ANNOTATION)
+        if not isinstance(raw_arn, str) or not raw_arn.strip():
+            continue
+
+        role_arn = raw_arn.strip()
+        namespace = sanitize_name(meta.get("namespace"), fallback="default")
+        name = sanitize_name(meta.get("name"), fallback="unknown-serviceaccount")
+        resource_id = format_resource_id("serviceaccount", namespace, name)
+        arn_match = _ROLE_ARN_RE.match(role_arn)
+        arn_name = sanitize_name(arn_match.group(1), fallback="") if arn_match else ""
+        role = roles_by_arn.get(role_arn)
+        role_name = sanitize_name(
+            _as_dict(role).get("RoleName") or arn_name, fallback="unknown-role"
+        )
+        export_name = role_name if role is not None else arn_name
+
+        policy = None if role is None else _parse_trust_policy(role.get("AssumeRolePolicyDocument"))
+        if policy is None:
+            if role is None:
+                supplied = (
+                    "was not supplied" if iam_roles is None else "has no record for this role"
+                )
+                problem = f"{IAM_ROLES_FILENAME} {supplied} ({_policy_text(role_arn, max_len=200)})"
+            else:
+                problem = f'trust policy of role "{role_name}" is missing or not decodable JSON'
+            detail = f"Cannot verify IRSA trust policy: {problem}."
+            if export_name:
+                detail += (
+                    f" Export it with: aws iam get-role --role-name {export_name} --output json"
+                )
+            results.append(
+                Result(
+                    check_id="SEC-062",
+                    severity="HIGH",
+                    resource=resource_id,
+                    status="WARN",
+                    detail=detail,
+                    category="security",
+                )
+            )
+            continue
+
+        grants = _web_identity_grants(policy)
+        if not grants:
+            continue
+
+        findings: dict[str, list[str]] = {"FAIL": [], "WARN": []}
+        for number, statement in grants:
+            statement_failures, statement_warnings = _assess_web_identity_grant(statement)
+            prefix = f"statement {number}: " if len(grants) > 1 else ""
+            findings["FAIL"].extend(prefix + item for item in statement_failures)
+            findings["WARN"].extend(prefix + item for item in statement_warnings)
+
+        status: Status = "PASS"
+        detail = (
+            f'IRSA role "{role_name}" trust policy scopes ":sub" to exact service accounts '
+            'and pins ":aud" on every sts:AssumeRoleWithWebIdentity statement.'
+        )
+        if findings["FAIL"] or findings["WARN"]:
+            status = "FAIL" if findings["FAIL"] else "WARN"
+            detail = (
+                f'IRSA role "{role_name}": '
+                f"{'; '.join([*findings['FAIL'], *findings['WARN']])}. "
+                f"Use {_expected_condition(grants, namespace, name)}"
+            )
+        results.append(
+            Result(
+                check_id="SEC-062",
+                severity="HIGH",
+                resource=resource_id,
+                status=status,
+                detail=detail,
+                category="security",
+            )
+        )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +846,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_irsa_trust_policies(snapshot.service_accounts, snapshot.iam_roles))
     return results
