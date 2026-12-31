@@ -1,4 +1,4 @@
-"""Read-only Kubernetes manifest and EC2 inventory collectors.
+"""Read-only Kubernetes manifest, EC2 instance, and IAM role collectors.
 
 This module is the sole code path in eks-pulse that may contact a live cluster.
 ``collect_live`` runs only read-only ``kubectl get ... -o json`` commands via
@@ -23,22 +23,26 @@ LIVE_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "clusterrolebindings.json",
         ("kubectl", "get", "clusterrolebindings", "-o", "json"),
     ),
+    ("serviceaccounts.json", ("kubectl", "get", "serviceaccounts", "-A", "-o", "json")),
 )
 
 EC2_FILENAME = "ec2_instances.json"
+IAM_ROLES_FILENAME = "iam_roles.json"
 
 _VALID_CONTEXT_RE = re.compile(r"^[A-Za-z0-9._:/@-]+$")
 
 
 @dataclass(frozen=True)
 class ClusterSnapshot:
-    """Parsed Kubernetes manifests and optional EC2 instance inventory."""
+    """Parsed Kubernetes manifests and optional EC2 instance / IAM role inventory."""
 
     pods: list[dict[str, Any]]
     nodes: list[dict[str, Any]]
     namespaces: list[dict[str, Any]]
     cluster_role_bindings: list[dict[str, Any]]
+    service_accounts: list[dict[str, Any]]
     ec2_instances: list[dict[str, Any]] | None = None
+    iam_roles: list[dict[str, Any]] | None = None
 
 
 def _parse_k8s_list(data: Any, source: Path) -> list[dict[str, Any]]:
@@ -97,6 +101,28 @@ def _parse_ec2_instances(data: Any, source: Path) -> list[dict[str, Any]]:
     return instances
 
 
+def _parse_iam_roles(data: Any, source: Path) -> list[dict[str, Any]]:
+    """Extract IAM role records from get-role, list-roles, or bare array JSON."""
+    if isinstance(data, dict):
+        if "Roles" in data:
+            roles = data["Roles"]
+        elif "Role" in data:
+            roles = [data["Role"]]
+        else:
+            raise ValueError(f"{source}: expected IAM JSON with a 'Roles' or 'Role' key")
+    elif isinstance(data, list):
+        roles = data
+    else:
+        raise ValueError(f"{source}: expected a JSON object or array")
+
+    if not isinstance(roles, list):
+        raise ValueError(f"{source}: 'Roles' must be a JSON array")
+    for idx, role in enumerate(roles):
+        if not isinstance(role, dict):
+            raise ValueError(f"{source}: role at index {idx} must be a JSON object")
+    return roles
+
+
 def _load_json_file(file_path: Path) -> Any:
     """Read and decode a UTF-8 JSON file with contextual error reporting."""
     try:
@@ -132,12 +158,19 @@ def collect_dir(path: str | Path) -> ClusterSnapshot:
         ec2_data = _load_json_file(ec2_path)
         ec2_instances = _parse_ec2_instances(ec2_data, ec2_path)
 
+    iam_path = directory / IAM_ROLES_FILENAME
+    iam_roles: list[dict[str, Any]] | None = None
+    if iam_path.is_file():
+        iam_roles = _parse_iam_roles(_load_json_file(iam_path), iam_path)
+
     return ClusterSnapshot(
         pods=manifests["pods.json"],
         nodes=manifests["nodes.json"],
         namespaces=manifests["namespaces.json"],
         cluster_role_bindings=manifests["clusterrolebindings.json"],
+        service_accounts=manifests["serviceaccounts.json"],
         ec2_instances=ec2_instances,
+        iam_roles=iam_roles,
     )
 
 

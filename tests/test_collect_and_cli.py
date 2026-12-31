@@ -26,8 +26,38 @@ def test_collect_dir_loads_small_cluster_fixture() -> None:
     assert len(snapshot.nodes) == 2
     assert len(snapshot.namespaces) == 2
     assert len(snapshot.cluster_role_bindings) == 2
+    assert len(snapshot.service_accounts) == 3
+    assert snapshot.iam_roles is None
     assert snapshot.ec2_instances is not None
     assert len(snapshot.ec2_instances) == 2
+
+
+def test_collect_dir_iam_roles_optional_and_accepts_get_role_list_roles_and_array(
+    tmp_path: Path,
+) -> None:
+    empty_list = json.dumps({"apiVersion": "v1", "kind": "List", "items": []})
+    for filename, _ in LIVE_COMMANDS:
+        if filename != "serviceaccounts.json":
+            (tmp_path / filename).write_text(empty_list, encoding="utf-8")
+
+    with pytest.raises(FileNotFoundError, match="serviceaccounts.json"):
+        collect_dir(tmp_path)
+
+    (tmp_path / "serviceaccounts.json").write_text(empty_list, encoding="utf-8")
+    snapshot = collect_dir(tmp_path)
+    assert snapshot.service_accounts == []
+    assert snapshot.iam_roles is None
+
+    role = {"RoleName": "s3-reader", "Arn": "arn:aws:iam::111122223333:role/s3-reader"}
+    iam_path = tmp_path / "iam_roles.json"
+    for document in ({"Role": role}, {"Roles": [role]}, [role]):
+        iam_path.write_text(json.dumps(document), encoding="utf-8")
+        assert collect_dir(tmp_path).iam_roles == [role]
+
+    for malformed in ('{"Roles": "s3-reader"}', "[1]", '{"Account": {}}', "[] []"):
+        iam_path.write_text(malformed, encoding="utf-8")
+        with pytest.raises(ValueError):
+            collect_dir(tmp_path)
 
 
 def test_collect_dir_errors_on_missing_dir_or_missing_manifest(tmp_path: Path) -> None:
