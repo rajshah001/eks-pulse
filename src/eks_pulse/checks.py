@@ -22,6 +22,7 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _SYSTEM_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease"})
 _ENFORCE_LABEL = "pod-security.kubernetes.io/enforce"
 _VALID_SAFE_PSA_LEVELS = frozenset({"baseline", "restricted"})
+_IMDS_HOP_LIMIT = 1
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,11 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "security",
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
+    ),
+    "SEC-064": (
+        "security",
+        "HIGH",
+        "Karpenter EC2NodeClass/NodePool missing IMDSv2 enforcement, EBS encryption, or limits",
     ),
     "FIN-001": (
         "finops",
@@ -221,6 +227,17 @@ def check_host_namespaces(pods: list[dict[str, Any]]) -> list[Result]:
 
 def _is_positive_uid(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _describe(value: Any) -> str:
+    """Render an untrusted spec value for a finding detail, quoting strings."""
+    if value is None:
+        return "unset"
+    if isinstance(value, str):
+        return f"'{sanitize_name(value, fallback='unset')}'"
+    if isinstance(value, (dict, list)):
+        return "invalid"
+    return repr(value)
 
 
 def check_run_as_non_root(pods: list[dict[str, Any]]) -> list[Result]:
@@ -556,6 +573,102 @@ def check_cluster_admin_bindings(
     return results
 
 
+def _ec2_node_class_status(node_class: dict[str, Any]) -> tuple[Status, str]:
+    """Evaluate IMDSv2 enforcement and EBS encryption for one EC2NodeClass.
+
+    Each violation is stated as "path must be value (got current)" so it carries
+    its own remediation and stays short enough for the terminal table.
+    """
+    spec = _as_dict(node_class.get("spec"))
+
+    problems: list[str] = []
+    metadata_options = _as_dict(spec.get("metadataOptions"))
+    http_tokens = metadata_options.get("httpTokens")
+    if http_tokens != "required":
+        problems.append(
+            f"metadataOptions.httpTokens must be 'required' (got {_describe(http_tokens)})"
+        )
+    hop_limit = metadata_options.get("httpPutResponseHopLimit")
+    if hop_limit is not None and (
+        isinstance(hop_limit, bool)
+        or not isinstance(hop_limit, int)
+        or hop_limit != _IMDS_HOP_LIMIT
+    ):
+        problems.append(
+            f"metadataOptions.httpPutResponseHopLimit must be {_IMDS_HOP_LIMIT} "
+            f"(got {_describe(hop_limit)})"
+        )
+
+    mappings = [m for m in _as_list(spec.get("blockDeviceMappings")) if isinstance(m, dict)]
+    ebs_volumes = [mapping.get("ebs") for mapping in mappings if mapping.get("ebs") is not None]
+    unencrypted = sum(1 for ebs in ebs_volumes if _as_dict(ebs).get("encrypted") is not True)
+    if unencrypted:
+        problems.append(
+            "blockDeviceMappings[].ebs.encrypted must be true "
+            f"({unencrypted}/{len(ebs_volumes)} are not)"
+        )
+    if problems:
+        return "FAIL", "; ".join(problems) + "."
+
+    if not ebs_volumes:
+        return (
+            "WARN",
+            "No EBS block device mappings are declared, so this EC2NodeClass does not "
+            "enforce root volume encryption. Set ebs.encrypted=true on the root volume mapping.",
+        )
+    return (
+        "PASS",
+        "EC2NodeClass enforces IMDSv2 (httpTokens=required) and sets ebs.encrypted=true "
+        f"on {len(ebs_volumes)}/{len(ebs_volumes)} EBS block device mappings.",
+    )
+
+
+def _node_pool_status(node_pool: dict[str, Any]) -> tuple[Status, str]:
+    """Evaluate autoscaling capacity limits for one NodePool."""
+    limits = _as_dict(node_pool.get("spec")).get("limits")
+    if not _as_dict(limits):
+        state = "empty" if isinstance(limits, dict) else "missing"
+        return (
+            "FAIL",
+            f"spec.limits is {state}. Set spec.limits (for example cpu and memory) "
+            "to bound autoscaling cost.",
+        )
+    return "PASS", "NodePool sets spec.limits, bounding autoscaling capacity."
+
+
+def check_karpenter_nodepool_security(
+    ec2_node_classes: list[dict[str, Any]] | None,
+    node_pools: list[dict[str, Any]] | None,
+) -> list[Result]:
+    """SEC-064: Flag Karpenter EC2NodeClass/NodePool specs that leave nodes exposed.
+
+    EC2NodeClass must set metadataOptions.httpTokens=required with an
+    httpPutResponseHopLimit of 1, and every EBS block device mapping must set
+    ebs.encrypted=true. NodePool must set spec.limits. Clusters without the
+    Karpenter CRDs (both lists absent) produce no results.
+    """
+    evaluators = (
+        (ec2_node_classes, "ec2nodeclass", "unknown-ec2nodeclass", _ec2_node_class_status),
+        (node_pools, "nodepool", "unknown-nodepool", _node_pool_status),
+    )
+    results: list[Result] = []
+    for resources, kind, fallback, evaluate in evaluators:
+        for resource in resources or []:
+            name = sanitize_name(_as_dict(resource.get("metadata")).get("name"), fallback=fallback)
+            status, detail = evaluate(resource)
+            results.append(
+                Result(
+                    check_id="SEC-064",
+                    severity="HIGH",
+                    resource=format_resource_id(kind, name),
+                    status=status,
+                    detail=detail,
+                    category="security",
+                )
+            )
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
@@ -567,4 +680,7 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(
+        check_karpenter_nodepool_security(snapshot.ec2_node_classes, snapshot.node_pools)
+    )
     return results
