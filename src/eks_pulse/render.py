@@ -166,6 +166,24 @@ tr:last-child td {
   font-size: 0.98rem;
   color: var(--text);
 }
+details.remediation {
+  margin-top: 6px;
+}
+details.remediation summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+details.remediation pre {
+  margin: 6px 0 0 0;
+  padding: 10px 12px;
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  white-space: pre-wrap;
+  overflow-x: auto;
+}
 footer {
   margin-top: 16px;
   color: var(--muted);
@@ -231,6 +249,25 @@ def _aggregate_category_checks(results: list[Result], category: str) -> list[dic
             row["status"] = "PASS"
         rows.append(row)
     return rows
+
+
+def _render_finding_detail_html(item: Result) -> str:
+    detail_html = _esc(sanitize_text(item.detail, max_len=400))
+    if item.remediation:
+        detail_html += (
+            '<details class="remediation">'
+            "<summary>Remediation YAML</summary>"
+            f'<pre class="mono">{_esc(item.remediation)}</pre>'
+            "</details>"
+        )
+    return detail_html
+
+
+def _serialize_result(res: Result) -> dict[str, Any]:
+    data = asdict(res)
+    if data.get("remediation") is None:
+        data.pop("remediation", None)
+    return data
 
 
 def _format_gib(num_bytes: float) -> str:
@@ -354,7 +391,7 @@ def render_html(
             f"<td>{_esc(_CATEGORY_LABELS.get(item.category, item.category))}</td>"
             f'<td class="mono">{_esc(item.check_id)}</td>'
             f'<td class="mono">{_esc(item.resource)}</td>'
-            f"<td>{_esc(sanitize_text(item.detail, max_len=300))}</td>"
+            f"<td>{_render_finding_detail_html(item)}</td>"
             "</tr>"
             for item in findings
         )
@@ -422,7 +459,7 @@ def render_json(
             "failed": score.failed,
         },
         "categories": {key: asdict(val) for key, val in score.categories.items()},
-        "results": [asdict(res) for res in results],
+        "results": [_serialize_result(res) for res in results],
     }
     if min_score is not None:
         payload["min_score"] = min_score
@@ -532,6 +569,14 @@ def render_table(
     else:
         findings_table.add_row("PASS", "-", "-", "-", "All checks passed.")
     console.print(findings_table)
+
+    remediation_checks = sorted({item.check_id for item in findings if item.remediation})
+    if remediation_checks:
+        joined = ", ".join(remediation_checks)
+        console.print(
+            f"Remediation YAML available for: {joined} "
+            "(use --format html/json or 'eks-pulse checks --remediation')."
+        )
 
     lines = [line.rstrip() for line in console.export_text().splitlines()]
     return "\n".join(lines) + "\n"

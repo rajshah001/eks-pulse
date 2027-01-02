@@ -23,22 +23,37 @@ LIVE_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "clusterrolebindings.json",
         ("kubectl", "get", "clusterrolebindings", "-o", "json"),
     ),
+    (
+        "networkpolicies.json",
+        ("kubectl", "get", "networkpolicies", "-A", "-o", "json"),
+    ),
 )
 
+REQUIRED_MANIFEST_FILES: tuple[str, ...] = (
+    "pods.json",
+    "nodes.json",
+    "namespaces.json",
+    "clusterrolebindings.json",
+)
+
+NETWORK_POLICIES_FILENAME = "networkpolicies.json"
 EC2_FILENAME = "ec2_instances.json"
+CLUSTER_METADATA_FILENAME = "cluster_metadata.json"
 
 _VALID_CONTEXT_RE = re.compile(r"^[A-Za-z0-9._:/@-]+$")
 
 
 @dataclass(frozen=True)
 class ClusterSnapshot:
-    """Parsed Kubernetes manifests and optional EC2 instance inventory."""
+    """Parsed Kubernetes manifests and optional EC2/cluster metadata."""
 
     pods: list[dict[str, Any]]
     nodes: list[dict[str, Any]]
     namespaces: list[dict[str, Any]]
     cluster_role_bindings: list[dict[str, Any]]
     ec2_instances: list[dict[str, Any]] | None = None
+    network_policies: list[dict[str, Any]] | None = None
+    cluster_metadata: dict[str, Any] | None = None
 
 
 def _parse_k8s_list(data: Any, source: Path) -> list[dict[str, Any]]:
@@ -110,8 +125,15 @@ def _load_json_file(file_path: Path) -> Any:
         raise ValueError(f"Invalid JSON in {file_path}: {exc}") from exc
 
 
+def _parse_cluster_metadata(data: Any, source: Path) -> dict[str, Any]:
+    """Validate optional cluster_metadata.json (e.g., EKS vpc-cni addon metadata)."""
+    if not isinstance(data, dict):
+        raise ValueError(f"{source}: expected a JSON object")
+    return data
+
+
 def collect_dir(path: str | Path) -> ClusterSnapshot:
-    """Load saved Kubernetes manifests (and optional EC2 JSON) from a directory."""
+    """Load saved Kubernetes manifests (and optional EC2/cluster JSON) from a directory."""
     directory = Path(path)
     if not directory.exists():
         raise FileNotFoundError(f"Input directory does not exist: {directory}")
@@ -119,12 +141,18 @@ def collect_dir(path: str | Path) -> ClusterSnapshot:
         raise NotADirectoryError(f"Input path is not a directory: {directory}")
 
     manifests: dict[str, list[dict[str, Any]]] = {}
-    for filename, _ in LIVE_COMMANDS:
+    for filename in REQUIRED_MANIFEST_FILES:
         file_path = directory / filename
         if not file_path.is_file():
             raise FileNotFoundError(f"Missing required manifest file: {file_path}")
         data = _load_json_file(file_path)
         manifests[filename] = _parse_k8s_list(data, file_path)
+
+    netpol_path = directory / NETWORK_POLICIES_FILENAME
+    network_policies: list[dict[str, Any]] | None = None
+    if netpol_path.is_file():
+        netpol_data = _load_json_file(netpol_path)
+        network_policies = _parse_k8s_list(netpol_data, netpol_path)
 
     ec2_path = directory / EC2_FILENAME
     ec2_instances: list[dict[str, Any]] | None = None
@@ -132,12 +160,20 @@ def collect_dir(path: str | Path) -> ClusterSnapshot:
         ec2_data = _load_json_file(ec2_path)
         ec2_instances = _parse_ec2_instances(ec2_data, ec2_path)
 
+    metadata_path = directory / CLUSTER_METADATA_FILENAME
+    cluster_metadata: dict[str, Any] | None = None
+    if metadata_path.is_file():
+        metadata_data = _load_json_file(metadata_path)
+        cluster_metadata = _parse_cluster_metadata(metadata_data, metadata_path)
+
     return ClusterSnapshot(
         pods=manifests["pods.json"],
         nodes=manifests["nodes.json"],
         namespaces=manifests["namespaces.json"],
         cluster_role_bindings=manifests["clusterrolebindings.json"],
         ec2_instances=ec2_instances,
+        network_policies=network_policies,
+        cluster_metadata=cluster_metadata,
     )
 
 

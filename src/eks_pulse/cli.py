@@ -1,5 +1,7 @@
 """Typer CLI entrypoint for eks-pulse."""
 
+import io
+import json
 import sys
 import tempfile
 from enum import StrEnum
@@ -7,9 +9,16 @@ from pathlib import Path
 from typing import Annotated
 
 import typer
+from rich.console import Console
+from rich.table import Table
 
 from eks_pulse import __version__
-from eks_pulse.checks import run_security_checks
+from eks_pulse.checks import (
+    CHECK_DESCRIPTIONS,
+    CHECK_REMEDIATIONS,
+    DEFAULT_SYSTEM_NAMESPACES,
+    run_security_checks,
+)
 from eks_pulse.collect import collect_dir, collect_live
 from eks_pulse.finops import run_finops_checks
 from eks_pulse.render import render_html, render_json, render_table
@@ -28,6 +37,13 @@ class OutputFormat(StrEnum):
     html = "html"
     json = "json"
     table = "table"
+
+
+class CatalogFormat(StrEnum):
+    """Supported check catalog output formats."""
+
+    table = "table"
+    json = "json"
 
 
 def _version_callback(value: bool) -> None:
@@ -99,6 +115,20 @@ def scan(
             help="Minimum passing overall score (0-100); exits with code 2 when below.",
         ),
     ] = 80.0,
+    exclude_namespace: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--exclude-namespace",
+            help="Additional namespace to exclude from SEC-066 workload audits (repeatable).",
+        ),
+    ] = None,
+    target_namespace: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--target-namespace",
+            help="Explicitly target namespace(s) for SEC-066 audits, including system namespaces.",
+        ),
+    ] = None,
 ) -> None:
     """Scan an EKS cluster snapshot (or live read-only cluster) and emit a scorecard."""
     try:
@@ -125,7 +155,12 @@ def scan(
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
-    security_results = run_security_checks(snapshot)
+    system_ns = DEFAULT_SYSTEM_NAMESPACES | set(exclude_namespace) if exclude_namespace else None
+    security_results = run_security_checks(
+        snapshot,
+        system_namespaces=system_ns,
+        target_namespaces=target_namespace,
+    )
     finops_report = run_finops_checks(snapshot, expect_karpenter=expect_karpenter)
     all_results = [*security_results, *finops_report.results]
     score = compute_score(all_results)
@@ -178,3 +213,84 @@ def scan(
 
     if score.overall_score < min_score:
         raise typer.Exit(code=2)
+
+
+@app.command()
+def checks(
+    check_id: Annotated[
+        str | None,
+        typer.Option(
+            "--check-id",
+            help="Filter catalog to a single check ID (e.g. SEC-066).",
+        ),
+    ] = None,
+    remediation: Annotated[
+        bool,
+        typer.Option(
+            "--remediation",
+            help="Include actionable YAML remediation snippets where available.",
+        ),
+    ] = False,
+    output_format: Annotated[
+        CatalogFormat,
+        typer.Option(
+            "--format",
+            help="Catalog output format: table or json.",
+        ),
+    ] = CatalogFormat.table,
+) -> None:
+    """List registered security and FinOps checks and optional remediation snippets."""
+    selected_ids = list(CHECK_DESCRIPTIONS)
+    if check_id is not None:
+        normalized = check_id.strip().upper()
+        if normalized not in CHECK_DESCRIPTIONS:
+            typer.echo(f"Error: Unknown check ID '{check_id}'.", err=True)
+            raise typer.Exit(code=1)
+        selected_ids = [normalized]
+
+    entries = []
+    for cid in selected_ids:
+        category, severity, description = CHECK_DESCRIPTIONS[cid]
+        entry: dict[str, str | None] = {
+            "check_id": cid,
+            "category": category,
+            "severity": severity,
+            "description": description,
+        }
+        if remediation and cid in CHECK_REMEDIATIONS:
+            entry["remediation"] = CHECK_REMEDIATIONS[cid]
+        entries.append(entry)
+
+    if output_format is CatalogFormat.json:
+        sys.stdout.write(json.dumps({"checks": entries}, indent=2) + "\n")
+        return
+
+    console = Console(
+        file=io.StringIO(),
+        record=True,
+        width=110,
+        force_terminal=False,
+        color_system=None,
+    )
+    table = Table(title=f"Registered Checks ({len(entries)})")
+    table.add_column("Check ID")
+    table.add_column("Category")
+    table.add_column("Severity")
+    table.add_column("Description")
+    cat_labels = {"security": "Security", "finops": "FinOps"}
+    for entry in entries:
+        table.add_row(
+            str(entry["check_id"]),
+            cat_labels.get(str(entry["category"]), str(entry["category"]).title()),
+            str(entry["severity"]),
+            str(entry["description"]),
+        )
+    console.print(table)
+    lines = [line.rstrip() for line in console.export_text().splitlines()]
+    sys.stdout.write("\n".join(lines) + "\n")
+
+    if remediation:
+        for entry in entries:
+            snippet = entry.get("remediation")
+            if snippet:
+                sys.stdout.write(f"\n# Remediation ({entry['check_id']})\n{snippet}\n")
