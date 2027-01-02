@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import subprocess
 from collections.abc import Callable
@@ -11,13 +12,16 @@ from unittest.mock import MagicMock, patch
 import pytest
 from typer.testing import CliRunner
 
-from eks_pulse.checks import run_security_checks
+from eks_pulse.checks import CHECK_DESCRIPTIONS, run_security_checks
 from eks_pulse.cli import app
 from eks_pulse.collect import LIVE_COMMANDS, OPTIONAL_LIVE_COMMANDS, collect_dir, collect_live
 from eks_pulse.finops import run_finops_checks
 from eks_pulse.score import compute_score
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "small-cluster"
+KARPENTER_SECURE_DIR = Path(__file__).parent / "fixtures" / "karpenter-secure"
+KARPENTER_MISCONFIGURED_DIR = Path(__file__).parent / "fixtures" / "karpenter-misconfigured"
+KARPENTER_NOT_INSTALLED_DIR = Path(__file__).parent / "fixtures" / "karpenter-not-installed"
 runner = CliRunner()
 EMPTY_LIST = json.dumps({"apiVersion": "v1", "kind": "List", "items": []})
 
@@ -293,3 +297,107 @@ def test_end_to_end_html_contains_overall_score_and_all_fail_resources(tmp_path:
     assert "<link" not in html_text.lower()
     assert "http://" not in html_text.lower()
     assert "https://" not in html_text.lower()
+
+
+def _scan_json(input_dir: Path) -> tuple[int, dict]:
+    result = runner.invoke(app, ["scan", "--input-dir", str(input_dir), "--format", "json"])
+    assert result.exit_code in (0, 2), result.output
+    return result.exit_code, json.loads(result.stdout)
+
+
+def _sec064(payload: dict) -> dict[str, tuple[str, str]]:
+    return {
+        r["resource"]: (r["status"], r["detail"])
+        for r in payload["results"]
+        if r["check_id"] == "SEC-064"
+    }
+
+
+def test_cli_karpenter_secure_fixture_passes_sec064_and_gate() -> None:
+    exit_code, payload = _scan_json(KARPENTER_SECURE_DIR)
+    assert exit_code == 0
+    assert payload["overall_score"] == 100.0
+    assert {resource: status for resource, (status, _) in _sec064(payload).items()} == {
+        "ec2nodeclass/default": "PASS",
+        "nodepool/general": "PASS",
+    }
+
+
+def test_cli_karpenter_misconfigured_fixture_fails_sec064_and_gate() -> None:
+    exit_code, payload = _scan_json(KARPENTER_MISCONFIGURED_DIR)
+    assert exit_code == 2
+    assert payload["gate_passed"] is False
+    assert payload["overall_score"] == 75.6
+
+    sec064 = _sec064(payload)
+    assert {resource: status for resource, (status, _) in sec064.items()} == {
+        "ec2nodeclass/default": "FAIL",
+        "ec2nodeclass/gpu": "FAIL",
+        "ec2nodeclass/no-ebs": "WARN",
+        "nodepool/general": "FAIL",
+        "nodepool/bounded": "PASS",
+    }
+    assert sec064["ec2nodeclass/default"] == (
+        "FAIL",
+        "metadataOptions.httpTokens must be 'required' (got 'optional'); "
+        "metadataOptions.httpPutResponseHopLimit must be 1 (got 2).",
+    )
+    assert sec064["ec2nodeclass/gpu"] == (
+        "FAIL",
+        "metadataOptions.httpTokens must be 'required' (got unset); "
+        "blockDeviceMappings[].ebs.encrypted must be true (1/2 are not).",
+    )
+    assert sec064["nodepool/general"] == (
+        "FAIL",
+        "spec.limits is missing. Set spec.limits (for example cpu and memory) "
+        "to bound autoscaling cost.",
+    )
+
+
+def test_cli_karpenter_not_installed_fixture_emits_no_sec064() -> None:
+    exit_code, payload = _scan_json(KARPENTER_NOT_INSTALLED_DIR)
+    assert exit_code == 0
+    assert payload["overall_score"] == 100.0
+    assert _sec064(payload) == {}
+
+    # The cluster is identical to the secure one apart from its Karpenter manifests.
+    _, secure = _scan_json(KARPENTER_SECURE_DIR)
+    assert payload["results"] == [r for r in secure["results"] if r["check_id"] != "SEC-064"]
+
+
+def test_cli_karpenter_table_and_html_show_sec064_findings(tmp_path: Path) -> None:
+    table = runner.invoke(
+        app,
+        ["scan", "--input-dir", str(KARPENTER_MISCONFIGURED_DIR), "--format", "table"],
+    )
+    assert table.exit_code == 2
+    assert "eks-pulse Overall Score: 75.6% (11 PASS, 1 WARN, 3 FAIL) | Gate (80%): FAIL" in (
+        table.stdout
+    )
+    assert table.stdout.count("SEC-064") == 4
+    for resource in (
+        "ec2nodeclass/default",
+        "ec2nodeclass/gpu",
+        "ec2nodeclass/no-ebs",
+        "nodepool/general",
+    ):
+        assert resource in table.stdout
+
+    report_path = tmp_path / "karpenter.html"
+    html_res = runner.invoke(
+        app,
+        [
+            "scan",
+            "--input-dir",
+            str(KARPENTER_MISCONFIGURED_DIR),
+            "--output",
+            str(report_path),
+        ],
+    )
+    assert html_res.exit_code == 2
+    html_text = report_path.read_text(encoding="utf-8")
+    assert CHECK_DESCRIPTIONS["SEC-064"][2] in html_text
+    # Every finding keeps its full remediation guidance in the HTML report.
+    for status, detail in _sec064(_scan_json(KARPENTER_MISCONFIGURED_DIR)[1]).values():
+        if status != "PASS":
+            assert html.escape(detail, quote=True) in html_text

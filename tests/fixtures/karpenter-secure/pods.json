@@ -1,0 +1,50 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "name": "api",
+        "namespace": "team"
+      },
+      "spec": {
+        "nodeName": "ip-10-0-1-10.ec2.internal",
+        "serviceAccountName": "api",
+        "hostNetwork": false,
+        "hostPID": false,
+        "hostIPC": false,
+        "securityContext": {
+          "runAsNonRoot": true,
+          "runAsUser": 1000
+        },
+        "containers": [
+          {
+            "name": "api",
+            "image": "example.invalid/api:1.0.0",
+            "securityContext": {
+              "privileged": false,
+              "allowPrivilegeEscalation": false,
+              "runAsNonRoot": true,
+              "runAsUser": 1000
+            },
+            "resources": {
+              "requests": {
+                "cpu": "200m",
+                "memory": "256Mi"
+              },
+              "limits": {
+                "cpu": "500m",
+                "memory": "512Mi"
+              }
+            }
+          }
+        ]
+      },
+      "status": {
+        "phase": "Running"
+      }
+    }
+  ]
+}

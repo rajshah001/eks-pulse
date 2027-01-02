@@ -1,0 +1,41 @@
+{
+  "apiVersion": "karpenter.k8s.aws/v1",
+  "kind": "EC2NodeClassList",
+  "items": [
+    {
+      "apiVersion": "karpenter.k8s.aws/v1",
+      "kind": "EC2NodeClass",
+      "metadata": {
+        "name": "default"
+      },
+      "spec": {
+        "metadataOptions": {
+          "httpEndpoint": "enabled",
+          "httpProtocolIPv6": "disabled",
+          "httpPutResponseHopLimit": 1,
+          "httpTokens": "required"
+        },
+        "blockDeviceMappings": [
+          {
+            "deviceName": "/dev/xvda",
+            "ebs": {
+              "volumeSize": "100Gi",
+              "volumeType": "gp3",
+              "encrypted": true,
+              "deleteOnTermination": true
+            }
+          },
+          {
+            "deviceName": "/dev/xvdb",
+            "ebs": {
+              "volumeSize": "200Gi",
+              "volumeType": "gp3",
+              "encrypted": true,
+              "deleteOnTermination": true
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
