@@ -192,6 +192,7 @@ def _sort_findings(results: list[Result]) -> list[Result]:
             _SEVERITY_RANK.get(r.severity, 9),
             r.check_id,
             r.resource,
+            r.detail,
         ),
     )
 
@@ -354,7 +355,7 @@ def render_html(
             f"<td>{_esc(_CATEGORY_LABELS.get(item.category, item.category))}</td>"
             f'<td class="mono">{_esc(item.check_id)}</td>'
             f'<td class="mono">{_esc(item.resource)}</td>'
-            f"<td>{_esc(sanitize_text(item.detail, max_len=300))}</td>"
+            f"<td>{_esc(sanitize_text(item.detail, max_len=600))}</td>"
             "</tr>"
             for item in findings
         )
@@ -527,7 +528,7 @@ def render_table(
                 item.severity,
                 item.check_id,
                 item.resource,
-                sanitize_text(item.detail, max_len=160),
+                sanitize_text(item.detail, max_len=450),
             )
     else:
         findings_table.add_row("PASS", "-", "-", "-", "All checks passed.")

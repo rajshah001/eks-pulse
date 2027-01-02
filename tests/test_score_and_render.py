@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from eks_pulse.checks import Result
-from eks_pulse.render import render_html, render_json
+from eks_pulse.render import render_html, render_json, render_table
 from eks_pulse.score import compute_score
 
 
@@ -112,3 +112,34 @@ def test_render_json_structure() -> None:
     payload = render_json(results, summary, min_score=80.0)
     assert '"overall_score": 100.0' in payload
     assert '"gate_passed": true' in payload
+
+
+def test_render_html_and_table_preserve_sec065_remediation_without_truncation() -> None:
+    remediation = (
+        "EKS control-plane logging disables required log type(s): api, audit, authenticator. "
+        "Remediation: aws eks update-cluster-config --name prod-eks "
+        '--logging \'{"clusterLogging":[{"types":["api","audit","authenticator"],'
+        '"enabled":true}]}\' '
+        '(Terraform: enabled_cluster_log_types = ["api", "audit", "authenticator"]).'
+    )
+    results = [
+        Result(
+            "SEC-065",
+            "HIGH",
+            "cluster/prod-eks/control-plane-logging",
+            "FAIL",
+            remediation,
+            "security",
+        )
+    ]
+    summary = compute_score(results)
+
+    html_doc = render_html(results, summary, min_score=80.0)
+    assert "aws eks update-cluster-config --name prod-eks" in html_doc
+    assert "enabled_cluster_log_types" in html_doc
+    assert "..." not in html_doc
+
+    table_doc = render_table(results, summary, min_score=80.0, width=180)
+    assert "update-cluster-config" in table_doc
+    assert "enabled_cluster_log_types" in table_doc
+    assert "..." not in table_doc

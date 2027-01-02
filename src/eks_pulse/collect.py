@@ -1,4 +1,4 @@
-"""Read-only Kubernetes manifest and EC2 inventory collectors.
+"""Read-only Kubernetes manifest, EC2, and EKS cluster collectors.
 
 This module is the sole code path in eks-pulse that may contact a live cluster.
 ``collect_live`` runs only read-only ``kubectl get ... -o json`` commands via
@@ -26,19 +26,21 @@ LIVE_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 EC2_FILENAME = "ec2_instances.json"
+CLUSTER_FILENAME = "cluster.json"
 
 _VALID_CONTEXT_RE = re.compile(r"^[A-Za-z0-9._:/@-]+$")
 
 
 @dataclass(frozen=True)
 class ClusterSnapshot:
-    """Parsed Kubernetes manifests and optional EC2 instance inventory."""
+    """Parsed Kubernetes manifests and optional EC2 instance and EKS cluster inventory."""
 
     pods: list[dict[str, Any]]
     nodes: list[dict[str, Any]]
     namespaces: list[dict[str, Any]]
     cluster_role_bindings: list[dict[str, Any]]
     ec2_instances: list[dict[str, Any]] | None = None
+    cluster: dict[str, Any] | None = None
 
 
 def _parse_k8s_list(data: Any, source: Path) -> list[dict[str, Any]]:
@@ -97,6 +99,13 @@ def _parse_ec2_instances(data: Any, source: Path) -> list[dict[str, Any]]:
     return instances
 
 
+def _parse_cluster(data: Any, source: Path) -> dict[str, Any]:
+    """Extract the cluster object from aws eks describe-cluster JSON output."""
+    if not isinstance(data, dict) or not isinstance(data.get("cluster"), dict):
+        raise ValueError(f"{source}: expected AWS describe-cluster JSON with a 'cluster' object")
+    return data["cluster"]
+
+
 def _load_json_file(file_path: Path) -> Any:
     """Read and decode a UTF-8 JSON file with contextual error reporting."""
     try:
@@ -111,7 +120,7 @@ def _load_json_file(file_path: Path) -> Any:
 
 
 def collect_dir(path: str | Path) -> ClusterSnapshot:
-    """Load saved Kubernetes manifests (and optional EC2 JSON) from a directory."""
+    """Load saved Kubernetes manifests (and optional EC2 and EKS cluster JSON) from a directory."""
     directory = Path(path)
     if not directory.exists():
         raise FileNotFoundError(f"Input directory does not exist: {directory}")
@@ -132,12 +141,19 @@ def collect_dir(path: str | Path) -> ClusterSnapshot:
         ec2_data = _load_json_file(ec2_path)
         ec2_instances = _parse_ec2_instances(ec2_data, ec2_path)
 
+    cluster_path = directory / CLUSTER_FILENAME
+    cluster: dict[str, Any] | None = None
+    if cluster_path.is_file():
+        cluster_data = _load_json_file(cluster_path)
+        cluster = _parse_cluster(cluster_data, cluster_path)
+
     return ClusterSnapshot(
         pods=manifests["pods.json"],
         nodes=manifests["nodes.json"],
         namespaces=manifests["namespaces.json"],
         cluster_role_bindings=manifests["clusterrolebindings.json"],
         ec2_instances=ec2_instances,
+        cluster=cluster,
     )
 
 
