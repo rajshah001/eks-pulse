@@ -25,9 +25,20 @@ LIVE_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ),
 )
 
+# Optional read-only kubectl commands: skipped when the cluster does not serve the resource
+# type, for example when the Karpenter CRDs are not installed.
+OPTIONAL_LIVE_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("ec2nodeclasses.json", ("kubectl", "get", "ec2nodeclasses", "-o", "json")),
+    ("nodepools.json", ("kubectl", "get", "nodepools", "-o", "json")),
+)
+
 EC2_FILENAME = "ec2_instances.json"
 
 _VALID_CONTEXT_RE = re.compile(r"^[A-Za-z0-9._:/@-]+$")
+# Either kubectl NotFound wording for a resource type the server does not serve.
+_RESOURCE_TYPE_NOT_FOUND_RE = re.compile(
+    r"the server doesn't have a resource type|the server could not find the requested resource"
+)
 
 
 @dataclass(frozen=True)
@@ -39,6 +50,8 @@ class ClusterSnapshot:
     namespaces: list[dict[str, Any]]
     cluster_role_bindings: list[dict[str, Any]]
     ec2_instances: list[dict[str, Any]] | None = None
+    ec2_node_classes: list[dict[str, Any]] | None = None
+    node_pools: list[dict[str, Any]] | None = None
 
 
 def _parse_k8s_list(data: Any, source: Path) -> list[dict[str, Any]]:
@@ -132,12 +145,20 @@ def collect_dir(path: str | Path) -> ClusterSnapshot:
         ec2_data = _load_json_file(ec2_path)
         ec2_instances = _parse_ec2_instances(ec2_data, ec2_path)
 
+    karpenter: dict[str, list[dict[str, Any]]] = {}
+    for filename, _ in OPTIONAL_LIVE_COMMANDS:
+        file_path = directory / filename
+        if file_path.is_file():
+            karpenter[filename] = _parse_k8s_list(_load_json_file(file_path), file_path)
+
     return ClusterSnapshot(
         pods=manifests["pods.json"],
         nodes=manifests["nodes.json"],
         namespaces=manifests["namespaces.json"],
         cluster_role_bindings=manifests["clusterrolebindings.json"],
         ec2_instances=ec2_instances,
+        ec2_node_classes=karpenter.get("ec2nodeclasses.json"),
+        node_pools=karpenter.get("nodepools.json"),
     )
 
 
@@ -151,6 +172,39 @@ def _validate_context(context: str) -> str:
     return context
 
 
+def _run_kubectl(argv: list[str], *, timeout: int, optional: bool = False) -> str | None:
+    """Run one read-only kubectl get command and return its raw JSON stdout.
+
+    Returns None when ``optional`` is set and the server does not serve the resource type.
+    """
+    try:
+        completed = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            check=True,
+            shell=False,
+            timeout=timeout,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError("kubectl executable not found on PATH") from exc
+    except subprocess.CalledProcessError as exc:
+        stderr = (exc.stderr or "").strip()
+        if optional and _RESOURCE_TYPE_NOT_FOUND_RE.search(stderr):
+            return None
+        raise RuntimeError(
+            f"Command {' '.join(argv)} failed (exit {exc.returncode}): {stderr}"
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"Command {' '.join(argv)} timed out after {timeout}s") from exc
+
+    try:
+        json.loads(completed.stdout)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Command {' '.join(argv)} did not return valid JSON: {exc}") from exc
+    return completed.stdout
+
+
 def collect_live(
     output_dir: str | Path,
     *,
@@ -159,7 +213,8 @@ def collect_live(
 ) -> ClusterSnapshot:
     """Run read-only kubectl get commands, save raw JSON files, and load the snapshot.
 
-    Never creates, patches, applies, or deletes any Kubernetes resource.
+    Never creates, patches, applies, or deletes any Kubernetes resource. A manifest from an
+    earlier live scan is removed when the cluster no longer serves its resource type.
     """
     if context is not None:
         _validate_context(context)
@@ -167,35 +222,18 @@ def collect_live(
     destination = Path(output_dir)
     destination.mkdir(parents=True, exist_ok=True)
 
-    for filename, base_argv in LIVE_COMMANDS:
+    commands = [(filename, base_argv, False) for filename, base_argv in LIVE_COMMANDS]
+    commands += [(filename, base_argv, True) for filename, base_argv in OPTIONAL_LIVE_COMMANDS]
+    for filename, base_argv, optional in commands:
         argv = list(base_argv)
         if context is not None:
             argv.extend(["--context", context])
 
-        try:
-            completed = subprocess.run(
-                argv,
-                capture_output=True,
-                text=True,
-                check=True,
-                shell=False,
-                timeout=timeout,
-            )
-        except FileNotFoundError as exc:
-            raise RuntimeError("kubectl executable not found on PATH") from exc
-        except subprocess.CalledProcessError as exc:
-            stderr = (exc.stderr or "").strip()
-            raise RuntimeError(
-                f"Command {' '.join(argv)} failed (exit {exc.returncode}): {stderr}"
-            ) from exc
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(f"Command {' '.join(argv)} timed out after {timeout}s") from exc
-
-        try:
-            json.loads(completed.stdout)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"Command {' '.join(argv)} did not return valid JSON: {exc}") from exc
-
-        (destination / filename).write_text(completed.stdout, encoding="utf-8")
+        stdout = _run_kubectl(argv, timeout=timeout, optional=optional)
+        target = destination / filename
+        if stdout is None:
+            target.unlink(missing_ok=True)
+        else:
+            target.write_text(stdout, encoding="utf-8")
 
     return collect_dir(destination)

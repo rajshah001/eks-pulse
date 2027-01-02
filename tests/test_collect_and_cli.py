@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -12,12 +13,43 @@ from typer.testing import CliRunner
 
 from eks_pulse.checks import run_security_checks
 from eks_pulse.cli import app
-from eks_pulse.collect import LIVE_COMMANDS, collect_dir, collect_live
+from eks_pulse.collect import LIVE_COMMANDS, OPTIONAL_LIVE_COMMANDS, collect_dir, collect_live
 from eks_pulse.finops import run_finops_checks
 from eks_pulse.score import compute_score
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "small-cluster"
 runner = CliRunner()
+EMPTY_LIST = json.dumps({"apiVersion": "v1", "kind": "List", "items": []})
+
+
+def _completed_process(stdout: str) -> MagicMock:
+    completed = MagicMock(spec=subprocess.CompletedProcess)
+    completed.stdout = stdout
+    completed.stderr = ""
+    completed.returncode = 0
+    return completed
+
+
+def _karpenter_list(kind: str, name: str) -> str:
+    return json.dumps(
+        {
+            "apiVersion": "karpenter.sh/v1",
+            "kind": f"{kind}List",
+            "items": [{"apiVersion": "karpenter.sh/v1", "kind": kind, "metadata": {"name": name}}],
+        }
+    )
+
+
+def _kubectl_stub(optional_error: str = "") -> Callable[..., subprocess.CompletedProcess]:
+    """Stand in for subprocess.run; optional Karpenter lookups fail with optional_error."""
+    optional_argv = [list(base) for _, base in OPTIONAL_LIVE_COMMANDS]
+
+    def run(argv: list[str], **_: object) -> MagicMock:
+        if optional_error and any(argv[: len(base)] == base for base in optional_argv):
+            raise subprocess.CalledProcessError(1, argv, stderr=optional_error)
+        return _completed_process(EMPTY_LIST)
+
+    return run
 
 
 def test_collect_dir_loads_small_cluster_fixture() -> None:
@@ -48,6 +80,30 @@ def test_collect_dir_allows_missing_optional_ec2_file(tmp_path: Path) -> None:
     assert snapshot.pods == []
 
 
+def test_collect_dir_loads_optional_karpenter_manifests(tmp_path: Path) -> None:
+    for filename, _ in LIVE_COMMANDS:
+        (tmp_path / filename).write_text(EMPTY_LIST, encoding="utf-8")
+    (tmp_path / "ec2nodeclasses.json").write_text(
+        _karpenter_list("EC2NodeClass", "default"), encoding="utf-8"
+    )
+    (tmp_path / "nodepools.json").write_text(
+        _karpenter_list("NodePool", "general"), encoding="utf-8"
+    )
+
+    snapshot = collect_dir(tmp_path)
+    assert [nc["metadata"]["name"] for nc in snapshot.ec2_node_classes] == ["default"]
+    assert [np["metadata"]["name"] for np in snapshot.node_pools] == ["general"]
+
+
+def test_collect_dir_without_karpenter_manifests_reports_them_absent(tmp_path: Path) -> None:
+    for filename, _ in LIVE_COMMANDS:
+        (tmp_path / filename).write_text(EMPTY_LIST, encoding="utf-8")
+
+    snapshot = collect_dir(tmp_path)
+    assert snapshot.ec2_node_classes is None
+    assert snapshot.node_pools is None
+
+
 def test_collect_live_runs_readonly_kubectl_commands_without_shell(tmp_path: Path) -> None:
     empty_list = json.dumps({"apiVersion": "v1", "kind": "List", "items": []})
     fake_completed = MagicMock(spec=subprocess.CompletedProcess)
@@ -59,10 +115,11 @@ def test_collect_live_runs_readonly_kubectl_commands_without_shell(tmp_path: Pat
         snapshot = collect_live(tmp_path, context="staging-eks")
 
     assert snapshot.pods == []
-    assert mock_run.call_count == len(LIVE_COMMANDS)
+    all_commands = LIVE_COMMANDS + OPTIONAL_LIVE_COMMANDS
+    assert mock_run.call_count == len(all_commands)
 
     for call_args, (filename, expected_base) in zip(
-        mock_run.call_args_list, LIVE_COMMANDS, strict=True
+        mock_run.call_args_list, all_commands, strict=True
     ):
         argv = call_args.args[0]
         kwargs = call_args.kwargs
@@ -78,6 +135,45 @@ def test_collect_live_runs_readonly_kubectl_commands_without_shell(tmp_path: Pat
 def test_collect_live_rejects_flag_like_context(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Invalid kubectl context"):
         collect_live(tmp_path, context="--kubeconfig=/etc/passwd")
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        'error: the server doesn\'t have a resource type "nodepools"',
+        "Error from server (NotFound): the server could not find the requested resource",
+    ],
+)
+def test_collect_live_tolerates_missing_karpenter_crds(tmp_path: Path, stderr: str) -> None:
+    stale = tmp_path / "nodepools.json"
+    stale.write_text(_karpenter_list("NodePool", "stale"), encoding="utf-8")
+
+    with patch("eks_pulse.collect.subprocess.run", side_effect=_kubectl_stub(stderr)):
+        snapshot = collect_live(tmp_path)
+
+    assert snapshot.pods == []
+    assert snapshot.ec2_node_classes is None
+    assert snapshot.node_pools is None
+    assert (tmp_path / "pods.json").is_file()
+    assert not (tmp_path / "ec2nodeclasses.json").exists()
+    assert not stale.exists()
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "Error from server (Forbidden): nodepools.karpenter.sh is forbidden",
+        "error: You must be logged in to the server (Unauthorized)",
+    ],
+)
+def test_collect_live_fails_when_karpenter_manifests_cannot_be_read(
+    tmp_path: Path, stderr: str
+) -> None:
+    with (
+        patch("eks_pulse.collect.subprocess.run", side_effect=_kubectl_stub(stderr)),
+        pytest.raises(RuntimeError, match="failed"),
+    ):
+        collect_live(tmp_path)
 
 
 def test_cli_exit_code_2_below_min_score_and_writes_report(tmp_path: Path) -> None:
