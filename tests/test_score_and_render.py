@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from eks_pulse.checks import Result
-from eks_pulse.render import render_html, render_json
+from eks_pulse.render import render_html, render_json, render_table
 from eks_pulse.score import compute_score
 
 
@@ -112,3 +112,34 @@ def test_render_json_structure() -> None:
     payload = render_json(results, summary, min_score=80.0)
     assert '"overall_score": 100.0' in payload
     assert '"gate_passed": true' in payload
+    assert '"remediation"' not in payload
+
+
+def test_render_remediation_html_json_and_table() -> None:
+    remediation = "kind: NetworkPolicy\nmetadata:\n  name: <escaped>\n"
+    results = [
+        Result(
+            "SEC-066",
+            "HIGH",
+            "namespace/legacy",
+            "FAIL",
+            "Namespace has no NetworkPolicy.",
+            "security",
+            remediation=remediation,
+        ),
+        Result("SEC-066", "HIGH", "namespace/payments", "PASS", "Hardened.", "security"),
+    ]
+    summary = compute_score(results)
+
+    doc = render_html(results, summary)
+    assert '<details class="remediation">' in doc
+    assert "&lt;escaped&gt;" in doc
+    assert "<script" not in doc.lower()
+
+    payload = render_json(results, summary)
+    assert '"remediation"' in payload
+    assert "kind: NetworkPolicy" in payload
+
+    table_out = render_table(results, summary)
+    assert "Remediation YAML available for: SEC-066" in table_out
+    assert all(line == line.rstrip() for line in table_out.splitlines())
