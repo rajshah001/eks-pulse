@@ -1,6 +1,6 @@
 # eks-pulse
 
-`eks-pulse` is a read-only Python 3.11+ CLI that scores Amazon EKS cluster manifests against core Kubernetes security best practices and Karpenter/Spot FinOps signals, producing a single self-contained HTML scorecard (with inline CSS, no scripts, no external assets, and no charts), JSON, or terminal table output. It works completely offline from saved JSON manifests and supports a `--min-score` gate (exit code `2`) for CI checks.
+`eks-pulse` is a read-only Python 3.11+ CLI that scores Amazon EKS cluster manifests against core Kubernetes security best practices, Karpenter node-class security, and Karpenter/Spot FinOps signals, producing a single self-contained HTML scorecard (with inline CSS, no scripts, no external assets, and no charts), JSON, or terminal table output. It works completely offline from saved JSON manifests and supports a `--min-score` gate (exit code `2`) for CI checks.
 
 ## Install
 
@@ -92,6 +92,48 @@ EC2 Spot Share: 50.0% (1/2 active instances)
 exit=2
 ```
 
+### Karpenter Security (`SEC-064`)
+
+`SEC-064` audits Karpenter `EC2NodeClass` and `NodePool` manifests. It runs only when `ec2nodeclasses.json` or `nodepools.json` is present in `--input-dir`; a cluster without the Karpenter CRDs is scored exactly as before.
+
+To capture those manifests alongside the others:
+
+```bash
+kubectl get ec2nodeclasses -o json > snapshot-dir/ec2nodeclasses.json
+kubectl get nodepools -o json > snapshot-dir/nodepools.json
+```
+
+Actual output from running `.venv/bin/eks-pulse scan --input-dir tests/fixtures/karpenter-misconfigured --format table`, trimmed to the summary line and the findings table:
+
+```text
+eks-pulse Overall Score: 75.6% (11 PASS, 1 WARN, 3 FAIL) | Gate (80%): FAIL
+                                                 Findings (4)
+┏━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃ Status ┃ Severity ┃ Check   ┃ Resource             ┃ Detail                                                ┃
+┡━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┩
+│ FAIL   │ HIGH     │ SEC-064 │ ec2nodeclass/default │ metadataOptions.httpTokens must be 'required' (got    │
+│        │          │         │                      │ 'optional'); metadataOptions.httpPutResponseHopLimit  │
+│        │          │         │                      │ must be 1 (got 2).                                    │
+│ FAIL   │ HIGH     │ SEC-064 │ ec2nodeclass/gpu     │ metadataOptions.httpTokens must be 'required' (got    │
+│        │          │         │                      │ unset); blockDeviceMappings[].ebs.encrypted must be   │
+│        │          │         │                      │ true (1/2 are not).                                   │
+│ FAIL   │ HIGH     │ SEC-064 │ nodepool/general     │ spec.limits is missing. Set spec.limits (for example  │
+│        │          │         │                      │ cpu and memory) to bound autoscaling cost.            │
+│ WARN   │ HIGH     │ SEC-064 │ ec2nodeclass/no-ebs  │ No EBS block device mappings are declared, so this    │
+│        │          │         │                      │ EC2NodeClass does not enforce root volume encryption. │
+│        │          │         │                      │ Set ebs.encrypted=true on the root volume mapping.    │
+└────────┴──────────┴─────────┴──────────────────────┴───────────────────────────────────────────────────────┘
+exit=2
+```
+
+Three fixture directories under `tests/fixtures` ship with identical pod, node, namespace, and ClusterRoleBinding manifests; only their Karpenter manifests differ:
+
+| Fixture | Karpenter manifests | Score | Exit code at `--min-score 80` |
+| --- | --- | --- | --- |
+| `karpenter-secure` | `EC2NodeClass` enforcing IMDSv2 with encrypted EBS volumes; `NodePool` with `spec.limits` | 100.0% | `0` |
+| `karpenter-misconfigured` | Permissive IMDS options, unencrypted EBS volume, `EC2NodeClass` without EBS mappings, `NodePool` without `spec.limits` | 75.6% | `2` |
+| `karpenter-not-installed` | None | 100.0% (no `SEC-064` results) | `0` |
+
 ### CLI Options
 
 ```text
@@ -114,12 +156,23 @@ Exact commands executed by `collect_live()` (each saved as raw JSON):
 2. `kubectl get nodes -o json` -> `nodes.json`
 3. `kubectl get namespaces -o json` -> `namespaces.json`
 4. `kubectl get clusterrolebindings -o json` -> `clusterrolebindings.json`
+5. `kubectl get ec2nodeclasses -o json` -> `ec2nodeclasses.json` (optional)
+6. `kubectl get nodepools -o json` -> `nodepools.json` (optional)
 
 To include EC2 Spot share scoring in an offline snapshot directory, save AWS EC2 inventory alongside those files as `ec2_instances.json`:
 
 ```bash
 aws ec2 describe-instances --output json > snapshot-dir/ec2_instances.json
 ```
+
+To include the Karpenter security check (`SEC-064`), save the Karpenter manifests as `ec2nodeclasses.json` and `nodepools.json`:
+
+```bash
+kubectl get ec2nodeclasses -o json > snapshot-dir/ec2nodeclasses.json
+kubectl get nodepools -o json > snapshot-dir/nodepools.json
+```
+
+`--live` also runs the two optional Karpenter commands. Each is skipped only when `kubectl` reports that the server does not serve its resource type (`the server doesn't have a resource type` or `the server could not find the requested resource`), as when the Karpenter CRDs are not installed. No file is then written, and a manifest left behind by an earlier live scan into the same directory is removed so it cannot be scored. Any other `kubectl` failure, including missing RBAC permission to list Karpenter resources, still exits with code `1`.
 
 Note: live cluster execution is verified in the test suite only by mocking `subprocess.run`; it has not been run against a live EKS cluster during build verification.
 
@@ -137,6 +190,7 @@ Each check result is weighted by severity (`CRITICAL=4`, `HIGH=3`, `MEDIUM=2`, `
 | `SEC-006` | Security | `MEDIUM` | Pod uses the `default` ServiceAccount without `automountServiceAccountToken: false` |
 | `SEC-007` | Security | `MEDIUM` | Namespace is missing the `pod-security.kubernetes.io/enforce` label (`WARN` if set to `privileged`) |
 | `SEC-008` | Security | `CRITICAL` | `ClusterRoleBinding` grants `cluster-admin` or `system:masters` to a non-system subject |
+| `SEC-064` | Security | `HIGH` | Karpenter `EC2NodeClass` does not set `metadataOptions.httpTokens: required` with `httpPutResponseHopLimit: 1`, has an EBS `blockDeviceMappings[]` entry without `ebs.encrypted: true`, or `NodePool` has no `spec.limits` (`WARN` when an `EC2NodeClass` declares no EBS volume mapping) |
 | `FIN-001` | FinOps | `MEDIUM` | No node carries a `karpenter.sh/nodepool` label when `--expect-karpenter` is enabled |
 | `FIN-002` | FinOps | `MEDIUM` | Active EC2 Spot instance share is below the `60%` threshold (when `ec2_instances.json` is provided) |
 | `FIN-003` | FinOps | `HIGH` | Node requested CPU or memory exceeds `90%` of `status.allocatable` |
@@ -145,11 +199,14 @@ Each check result is weighted by severity (`CRITICAL=4`, `HIGH=3`, `MEDIUM=2`, `
 ## Limits
 
 - **Static posture only**: `eks-pulse` evaluates point-in-time manifest snapshots. It does not observe runtime behavior, network traffic, audit logs, or admission controller decisions.
-- **No Kubernetes API-server calls**: `eks-pulse` does not embed a Kubernetes client library or talk to the API server directly; `--live` only invokes the four read-only `kubectl get` commands listed above.
+- **No Kubernetes API-server calls**: `eks-pulse` does not embed a Kubernetes client library or talk to the API server directly; `--live` only invokes the read-only `kubectl get` commands listed above.
 - **No vulnerability scanning**: `eks-pulse` does not inspect container images, OS packages, SBOMs, or CVE databases.
 - **Kubelet data comes from the Node object**: kubelet version skew and allocatable capacity are read from `Node.status.nodeInfo.kubeletVersion` and `Node.status.allocatable`, not queried from kubelet endpoints.
 - **Requests-based right-sizing hints**: node CPU and memory percentages compare active pod `resources.requests` against node `status.allocatable`, not real-time utilization metrics from Metrics Server or Prometheus.
 - **Optional EC2 Spot data**: Spot share is only evaluated when an `ec2_instances.json` file from `aws ec2 describe-instances --output json` is present in `--input-dir`.
+- **Optional Karpenter data**: `SEC-064` is only evaluated when `ec2nodeclasses.json` or `nodepools.json` is present in `--input-dir`.
+- **Karpenter security is declared-config only**: `SEC-064` reads `EC2NodeClass` and `NodePool` specs. It does not inspect running instances, AMI block-device mappings, or account-level EBS default encryption, so an `EC2NodeClass` that declares no EBS volume mapping is reported as `WARN` rather than `PASS` or `FAIL`.
+- **Truncated details**: the terminal table cuts each finding detail at 160 characters and the HTML findings at 300; the JSON output always carries the full text.
 
 ## License
 

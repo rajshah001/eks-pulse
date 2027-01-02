@@ -1,0 +1,72 @@
+{
+  "apiVersion": "karpenter.k8s.aws/v1",
+  "kind": "EC2NodeClassList",
+  "items": [
+    {
+      "apiVersion": "karpenter.k8s.aws/v1",
+      "kind": "EC2NodeClass",
+      "metadata": {
+        "name": "default"
+      },
+      "spec": {
+        "metadataOptions": {
+          "httpPutResponseHopLimit": 2,
+          "httpTokens": "optional"
+        },
+        "blockDeviceMappings": [
+          {
+            "deviceName": "/dev/xvda",
+            "ebs": {
+              "volumeSize": "100Gi",
+              "volumeType": "gp3",
+              "encrypted": true,
+              "deleteOnTermination": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "karpenter.k8s.aws/v1",
+      "kind": "EC2NodeClass",
+      "metadata": {
+        "name": "gpu"
+      },
+      "spec": {
+        "blockDeviceMappings": [
+          {
+            "deviceName": "/dev/xvda",
+            "ebs": {
+              "volumeSize": "100Gi",
+              "volumeType": "gp3",
+              "encrypted": true,
+              "deleteOnTermination": true
+            }
+          },
+          {
+            "deviceName": "/dev/xvdb",
+            "ebs": {
+              "volumeSize": "500Gi",
+              "volumeType": "gp3",
+              "encrypted": false,
+              "deleteOnTermination": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "karpenter.k8s.aws/v1",
+      "kind": "EC2NodeClass",
+      "metadata": {
+        "name": "no-ebs"
+      },
+      "spec": {
+        "metadataOptions": {
+          "httpPutResponseHopLimit": 1,
+          "httpTokens": "required"
+        }
+      }
+    }
+  ]
+}
