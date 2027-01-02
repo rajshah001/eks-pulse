@@ -1,4 +1,4 @@
-"""Pure Kubernetes security posture checks and name-sanitizing helpers."""
+"""Pure Kubernetes and EKS security posture checks and name-sanitizing helpers."""
 
 from __future__ import annotations
 
@@ -22,6 +22,12 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _SYSTEM_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease"})
 _ENFORCE_LABEL = "pod-security.kubernetes.io/enforce"
 _VALID_SAFE_PSA_LEVELS = frozenset({"baseline", "restricted"})
+_PSA_PRIVILEGED_EXEMPTION_ANNOTATION = "eks-pulse.io/psa-privileged-exemption"
+_NON_EXEMPTION_VALUES = frozenset({"false", "0", "no", "none"})
+_REQUIRED_CONTROL_PLANE_LOGS: tuple[str, ...] = ("api", "audit", "authenticator")
+_KMS_KEY_ARN_RE = re.compile(
+    r"^arn:aws(?:-[a-z0-9-]+)?:kms:[a-z0-9-]+:\d{12}:(?:key|alias)/[A-Za-z0-9/_-]+$"
+)
 
 
 @dataclass(frozen=True)
@@ -56,6 +62,12 @@ CHECK_DESCRIPTIONS: dict[str, tuple[Category, Severity, str]] = {
         "security",
         "CRITICAL",
         "ClusterRoleBinding grants cluster-admin or system:masters to non-system subject",
+    ),
+    "SEC-065": (
+        "security",
+        "HIGH",
+        "Namespace lacks Pod Security Admission enforcement or EKS cluster lacks "
+        "control-plane logging or secrets envelope encryption",
     ),
     "FIN-001": (
         "finops",
@@ -556,8 +568,292 @@ def check_cluster_admin_bindings(
     return results
 
 
+def _get_privileged_exemption_reason(annotations: dict[str, Any]) -> str | None:
+    """Return a sanitized rationale when a valid privileged PSA exemption annotation is set."""
+    raw = annotations.get(_PSA_PRIVILEGED_EXEMPTION_ANNOTATION)
+    if not isinstance(raw, str):
+        return None
+    reason = sanitize_text(raw, max_len=120)
+    if not reason or reason.lower() in _NON_EXEMPTION_VALUES:
+        return None
+    return reason
+
+
+def _evaluate_namespace_psa(ns: dict[str, Any]) -> Result | None:
+    """Evaluate SEC-065 Pod Security Admission enforcement for one namespace."""
+    meta = _as_dict(_as_dict(ns).get("metadata"))
+    raw_name = meta.get("name")
+    if isinstance(raw_name, str) and raw_name in _SYSTEM_NAMESPACES:
+        return None
+
+    ns_name = sanitize_name(raw_name, fallback="unknown-namespace")
+    resource_id = format_resource_id("namespace", ns_name)
+    labels = _as_dict(meta.get("labels"))
+    annotations = _as_dict(meta.get("annotations"))
+    enforce_raw = labels.get(_ENFORCE_LABEL)
+
+    if not isinstance(enforce_raw, str) or not enforce_raw.strip():
+        return Result(
+            check_id="SEC-065",
+            severity="HIGH",
+            resource=resource_id,
+            status="FAIL",
+            detail=(
+                f"Namespace is missing the {_ENFORCE_LABEL} label. "
+                f"Remediation: kubectl label ns {ns_name} {_ENFORCE_LABEL}=restricted "
+                "pod-security.kubernetes.io/audit=restricted "
+                "pod-security.kubernetes.io/warn=restricted --overwrite"
+            ),
+            category="security",
+        )
+
+    if enforce_raw == "restricted":
+        return Result(
+            check_id="SEC-065",
+            severity="HIGH",
+            resource=resource_id,
+            status="PASS",
+            detail=(
+                "Namespace enforces Pod Security standard 'restricted' "
+                f"({_ENFORCE_LABEL}=restricted)."
+            ),
+            category="security",
+        )
+
+    if enforce_raw == "baseline":
+        return Result(
+            check_id="SEC-065",
+            severity="HIGH",
+            resource=resource_id,
+            status="PASS",
+            detail=(
+                f"Namespace enforces Pod Security standard 'baseline' ({_ENFORCE_LABEL}=baseline; "
+                "'restricted' recommended where compatible)."
+            ),
+            category="security",
+        )
+
+    if enforce_raw == "privileged":
+        exemption_reason = _get_privileged_exemption_reason(annotations)
+        if exemption_reason is not None:
+            return Result(
+                check_id="SEC-065",
+                severity="HIGH",
+                resource=resource_id,
+                status="PASS",
+                detail=(
+                    f"Namespace sets {_ENFORCE_LABEL}=privileged with explicit exemption "
+                    f"({_PSA_PRIVILEGED_EXEMPTION_ANNOTATION}: '{exemption_reason}')."
+                ),
+                category="security",
+            )
+        return Result(
+            check_id="SEC-065",
+            severity="HIGH",
+            resource=resource_id,
+            status="FAIL",
+            detail=(
+                f"Namespace sets {_ENFORCE_LABEL}=privileged without an explicit "
+                f"{_PSA_PRIVILEGED_EXEMPTION_ANNOTATION} annotation. "
+                f"Remediation: kubectl label ns {ns_name} {_ENFORCE_LABEL}=restricted "
+                f"--overwrite (or annotate {_PSA_PRIVILEGED_EXEMPTION_ANNOTATION} "
+                "with a justification)"
+            ),
+            category="security",
+        )
+
+    safe_enforce = sanitize_name(enforce_raw, fallback="invalid")
+    return Result(
+        check_id="SEC-065",
+        severity="HIGH",
+        resource=resource_id,
+        status="FAIL",
+        detail=(
+            f"Namespace sets invalid {_ENFORCE_LABEL}='{safe_enforce}' "
+            "(expected 'restricted' or 'baseline'). "
+            f"Remediation: kubectl label ns {ns_name} {_ENFORCE_LABEL}=restricted --overwrite"
+        ),
+        category="security",
+    )
+
+
+def _extract_enabled_control_plane_logs(cluster: dict[str, Any]) -> set[str] | None:
+    """Return enabled EKS control-plane log types, or None when logging config is absent."""
+    logging_cfg = cluster.get("logging")
+    if not isinstance(logging_cfg, dict):
+        return None
+    setups = logging_cfg.get("clusterLogging")
+    if not isinstance(setups, list):
+        return None
+
+    enabled: set[str] = set()
+    disabled: set[str] = set()
+    for raw_setup in setups:
+        if not isinstance(raw_setup, dict):
+            continue
+        types = [t for t in _as_list(raw_setup.get("types")) if isinstance(t, str)]
+        if raw_setup.get("enabled") is True:
+            enabled.update(types)
+        elif raw_setup.get("enabled") is False:
+            disabled.update(types)
+    return enabled - disabled
+
+
+def _evaluate_cluster_logging(cluster: dict[str, Any], cluster_name: str) -> Result:
+    """Evaluate SEC-065 EKS control-plane audit/API/authenticator logging posture."""
+    resource_id = format_resource_id("cluster", cluster_name, "control-plane-logging")
+    enabled = _extract_enabled_control_plane_logs(cluster)
+    remediation = (
+        f"Remediation: aws eks update-cluster-config --name {cluster_name} "
+        '--logging \'{"clusterLogging":[{"types":["api","audit","authenticator"],'
+        '"enabled":true}]}\' '
+        '(Terraform: enabled_cluster_log_types = ["api", "audit", "authenticator"]).'
+    )
+
+    if enabled is None:
+        return Result(
+            check_id="SEC-065",
+            severity="HIGH",
+            resource=resource_id,
+            status="FAIL",
+            detail=(
+                "EKS control-plane logging configuration is missing "
+                f"(required: api, audit, authenticator). {remediation}"
+            ),
+            category="security",
+        )
+
+    missing = [lt for lt in _REQUIRED_CONTROL_PLANE_LOGS if lt not in enabled]
+    if not missing:
+        return Result(
+            check_id="SEC-065",
+            severity="HIGH",
+            resource=resource_id,
+            status="PASS",
+            detail=(
+                "EKS control-plane logging enables required log types: api, audit, authenticator."
+            ),
+            category="security",
+        )
+
+    missing_str = ", ".join(missing)
+    if "audit" in missing:
+        return Result(
+            check_id="SEC-065",
+            severity="HIGH",
+            resource=resource_id,
+            status="FAIL",
+            detail=(
+                f"EKS control-plane logging disables required log type(s): {missing_str}. "
+                f"{remediation}"
+            ),
+            category="security",
+        )
+
+    return Result(
+        check_id="SEC-065",
+        severity="HIGH",
+        resource=resource_id,
+        status="WARN",
+        detail=(
+            f"EKS control-plane logging enables audit but disables: {missing_str}. {remediation}"
+        ),
+        category="security",
+    )
+
+
+def _evaluate_cluster_secrets_encryption(cluster: dict[str, Any], cluster_name: str) -> Result:
+    """Evaluate SEC-065 EKS KMS envelope encryption posture for Kubernetes secrets."""
+    resource_id = format_resource_id("cluster", cluster_name, "secrets-encryption")
+    remediation = (
+        f"Remediation: aws eks associate-encryption-config --cluster-name {cluster_name} "
+        '--encryption-config \'[{"resources":["secrets"],'
+        '"provider":{"keyArn":"<kms-key-arn>"}}]\' '
+        '(Terraform: encryption_config { resources = ["secrets"] '
+        "provider { key_arn = ... } })."
+    )
+
+    configs = cluster.get("encryptionConfig")
+    if not isinstance(configs, list) or not configs:
+        return Result(
+            check_id="SEC-065",
+            severity="HIGH",
+            resource=resource_id,
+            status="FAIL",
+            detail=(
+                "EKS cluster does not configure encryptionConfig for Kubernetes secrets. "
+                f"{remediation}"
+            ),
+            category="security",
+        )
+
+    has_secrets_entry = False
+    for raw_entry in configs:
+        if not isinstance(raw_entry, dict):
+            continue
+        resources = [r for r in _as_list(raw_entry.get("resources")) if isinstance(r, str)]
+        if "secrets" not in resources:
+            continue
+        has_secrets_entry = True
+        provider = _as_dict(raw_entry.get("provider"))
+        key_arn = provider.get("keyArn")
+        if isinstance(key_arn, str) and _KMS_KEY_ARN_RE.fullmatch(key_arn.strip()):
+            safe_arn = sanitize_text(key_arn.strip(), max_len=200)
+            return Result(
+                check_id="SEC-065",
+                severity="HIGH",
+                resource=resource_id,
+                status="PASS",
+                detail=(
+                    "EKS cluster enables KMS envelope encryption for Kubernetes secrets "
+                    f"({safe_arn})."
+                ),
+                category="security",
+            )
+
+    reason = (
+        "EKS cluster encryptionConfig for secrets is missing a valid KMS provider.keyArn."
+        if has_secrets_entry
+        else "EKS cluster encryptionConfig does not include Kubernetes secrets."
+    )
+    return Result(
+        check_id="SEC-065",
+        severity="HIGH",
+        resource=resource_id,
+        status="FAIL",
+        detail=f"{reason} {remediation}",
+        category="security",
+    )
+
+
+def check_pss_and_control_plane_posture(
+    namespaces: list[dict[str, Any]],
+    cluster: dict[str, Any] | None = None,
+) -> list[Result]:
+    """SEC-065: Audit namespace Pod Security Admission and EKS control-plane logging/encryption.
+
+    Audits non-system namespaces (excluding kube-system, kube-public, kube-node-lease) for
+    pod-security.kubernetes.io/enforce labels, flagging missing labels or unexempted 'privileged'
+    enforcement. When EKS cluster metadata (cluster.json) is supplied, also audits required
+    control-plane log types (api, audit, authenticator) and KMS secrets envelope encryption.
+    """
+    results: list[Result] = []
+    for ns in namespaces:
+        outcome = _evaluate_namespace_psa(ns)
+        if outcome is not None:
+            results.append(outcome)
+
+    if cluster is not None:
+        cluster_dict = _as_dict(cluster)
+        cluster_name = sanitize_name(cluster_dict.get("name"), fallback="unknown-cluster")
+        results.append(_evaluate_cluster_logging(cluster_dict, cluster_name))
+        results.append(_evaluate_cluster_secrets_encryption(cluster_dict, cluster_name))
+
+    return results
+
+
 def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
-    """Execute all Kubernetes security posture checks against a ClusterSnapshot."""
+    """Execute all Kubernetes and EKS security posture checks against a ClusterSnapshot."""
     results: list[Result] = []
     results.extend(check_privileged_containers(snapshot.pods))
     results.extend(check_host_namespaces(snapshot.pods))
@@ -567,4 +863,5 @@ def run_security_checks(snapshot: ClusterSnapshot) -> list[Result]:
     results.extend(check_default_service_account(snapshot.pods))
     results.extend(check_namespace_pod_security(snapshot.namespaces))
     results.extend(check_cluster_admin_bindings(snapshot.cluster_role_bindings))
+    results.extend(check_pss_and_control_plane_posture(snapshot.namespaces, snapshot.cluster))
     return results

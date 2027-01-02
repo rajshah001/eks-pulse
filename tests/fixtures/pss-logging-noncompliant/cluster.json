@@ -1,0 +1,22 @@
+{
+  "cluster": {
+    "name": "prod-legacy-eks",
+    "arn": "arn:aws:eks:us-east-1:111122223333:cluster/prod-legacy-eks",
+    "version": "1.31",
+    "status": "ACTIVE",
+    "logging": {
+      "clusterLogging": [
+        {
+          "types": [
+            "api",
+            "audit",
+            "authenticator",
+            "controllerManager",
+            "scheduler"
+          ],
+          "enabled": false
+        }
+      ]
+    }
+  }
+}
